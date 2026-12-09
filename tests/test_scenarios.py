@@ -256,13 +256,26 @@ def test_non_intersection_centerlines_are_flagged_not_used():
     assert any("NOT at an intersection" in w for w in junction.warnings)
 
 
-def test_missing_regulatory_element_is_reported():
+def test_missing_regulatory_element_is_reported_only_when_asked():
+    """A named-but-unselected re_id is a note about the map, not the rules.
+
+    It is off by default because it says nothing about whether the yield
+    result is right, and one line per centerline buries the real warnings.
+    """
+    from yield_pipeline.config import PipelineConfig, RuleConfig
+
     features = make_junction([("S", "N"), ("E", "W")], {"S": PRIO})
     features = [f for f in features
                 if f["attributes"].get("lane_type") != "regulatory_element"]
-    junction = build_junction(features)
+
+    quiet = build_junction(features)
+    assert not any("no regulatory_element with that re_id" in w
+                   for w in quiet.warnings)
+
+    loud = build_junction(features,
+                          PipelineConfig(rules=RuleConfig(data_quality_warnings=True)))
     assert any("no regulatory_element with that re_id" in w
-               for w in junction.warnings)
+               for w in loud.warnings)
 
 
 def test_turn_classification():
@@ -290,8 +303,8 @@ def test_yield_to_cell_format():
     res = _run(make_junction([("S", "N"), ("E", "W"), ("E", "N")]))
     cells = build_yield_to_map(res)
     cell = cells[_fid(res, "S->N")]
-    #  road_id '' _ way_id , quoted, comma separated, de-duplicated, sorted
-    assert cell == '"RE\'\'_WEN","RE\'\'_WEW"', repr(cell)
+    #  road_id_way_id, comma separated, de-duplicated, sorted
+    assert cell == "RE_WEN,RE_WEW", repr(cell)
     # a centerline that yields to nobody gets an empty cell, not a null
     assert cells[_fid(res, "E->W")] == ""
 

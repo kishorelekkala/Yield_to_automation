@@ -16,7 +16,8 @@ the Processing-Toolbox entry point.
 """
 
 from .config import (DEFAULT_CONFIG, GeometryConfig, OutputConfig,
-                     PipelineConfig, RuleConfig, SchemaConfig, SignCodes)
+                     PipelineConfig, RuleConfig, SchemaConfig, SignCodes,
+                     WaitLineConfig)
 from .conflicts import detect_conflicts
 from .extract import ExtractionError, build_junction
 from .model import (Arm, Conflict, ConflictType, Junction, Movement,
@@ -25,22 +26,28 @@ from .model import (Arm, Conflict, ConflictType, Junction, Movement,
 from .rules import evaluate
 from .writer import (build_yield_lines, build_yield_to_map, format_yield_to,
                      summarise)
+from .wait_lines import (ReIdAllocator, WaitLinePlan, is_wait_line,
+                         plan_wait_lines, summarise_plan)
 
 __all__ = [
     "run", "build_junction", "evaluate", "detect_conflicts",
     "build_yield_to_map", "build_yield_lines", "format_yield_to", "summarise",
     "PipelineConfig", "SchemaConfig", "OutputConfig", "SignCodes",
-    "GeometryConfig", "RuleConfig", "DEFAULT_CONFIG",
+    "GeometryConfig", "RuleConfig", "WaitLineConfig", "DEFAULT_CONFIG",
+    "plan_wait_lines", "summarise_plan", "is_wait_line", "ReIdAllocator",
+    "WaitLinePlan",
     "Junction", "Movement", "Arm", "Conflict", "ConflictType", "TurnType",
     "PriorityClass", "Reason", "YieldRelation", "PipelineResult",
     "ExtractionError",
 ]
 
-__version__ = "0.1.0"
+__version__ = "3.6.0"
 
 
 def run(features, config: PipelineConfig = DEFAULT_CONFIG):
     """Full pipeline: features in, (result, yield_to cells, yield lines) out."""
     junction = build_junction(features, config)
     result = evaluate(junction, config)
-    return result, build_yield_to_map(result, config), build_yield_lines(result, config)
+    ids=[f.get("attributes",{}).get(config.schema.re_id) for f in features]
+    plan=plan_wait_lines(result,features,ReIdAllocator(ids,config.wait_lines.re_id_prefix),config)
+    return result, build_yield_to_map(result, config), plan.new_lines

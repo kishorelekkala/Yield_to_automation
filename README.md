@@ -1,254 +1,234 @@
-# Yield Rules Pipeline —  HD Lane Maps
+# Yield Rules Pipeline — Motor Ai HD Lane Maps
 
-Fills in the **`yield_to`** field automatically for T-junctions (3 arms) and
-cross-junctions (4 arms) in HD Lane Maps, following German traffic
-rules.
+Fills in **`yield_to`** and draws the **de341 wait lines** for T-junctions
+(3 arms) and cross-junctions (4 arms), following German traffic rules.
 
-Select an intersection in QGIS, press Run, and the tool works out who gives
-way to whom.
+Select an intersection in QGIS, press Run.
 
 ---
 
-## 1. What it does
+## 1. How to use it
 
-**In:** a HD Lane Map GeoJSON, with one intersection selected in QGIS.
+1. QGIS → **Plugins → Python Console** (Ctrl+Alt+P)
+2. Click **Show Editor**, open `scripts/run_in_console.py`
+3. Set `PIPELINE_PATH` once — the folder containing `yield_pipeline`
+4. **Select the centerlines of one intersection** on the canvas
+5. Press **Run**
 
-**Out:**
-- the `yield_to` field filled in on every centerline at that intersection
-- yield lines drawn on the map
-- a report saying which rules were used and why
+### What you get
 
-**Rules it applies:**
+**A new layer on the map** — `Wait lines HH:MM:SS` — holding the generated
+de341 lines so you can look at them. It is in memory only: it disappears when
+QGIS closes, and nothing is written to disk. Right-click → *Make Permanent*
+to keep one.
 
-- right before left
-- stop sign (DE 206)
-- yield sign (DE 205)
-- priority sign (DE 306 / DE 301)
-- priority path sign (DE 1002-xx — a priority road that turns)
-- traffic lights (red / yellow / green, and controlled turn arrows)
+**On the selected centerlines**, in the main layer:
+
+- `yield_to` — the lanes this one must give way to
+- `traffic_rule` — the new wait line's `re_id` appended
+
+Nothing outside the selection is touched.
+
+### Edit mode
+
+You do not have to save or switch anything off before running.
+
+- **Layer not in edit mode** — the values are written and saved for you.
+- **Layer already in edit mode** — the values go into the edit session that is
+  already open and are **left unsaved**. Press Save in QGIS to keep them, or
+  Undo to drop them. Nothing is committed on your behalf, because that session
+  may hold your own unsaved work.
 
 ---
 
 ## 2. What the data must contain
 
-**This is the part to get right.** If an attribute is missing the tool either
-skips the feature or guesses, and it tells you which in the report.
+Select **all** of these at the intersection:
 
-### Select all three of these at the intersection
-
-| Select | `lane_type` | Why it is needed |
+| Select | `lane_type` | Why |
 |---|---|---|
-| Centerlines | `centerline` | These are the lanes that get a `yield_to` value |
-| Road borders | `road` | Needed to work out which way each lane travels |
+| Centerlines | `centerline` | These get `yield_to` |
+| Road borders | `road` | The wait line is placed against the border of the lane you yield to |
 | Signs and lights | `regulatory_element` | These decide priority |
 
-Road borders are easy to forget. **Without them the direction of travel
-cannot be checked**, and a lane drawn backwards will be read backwards.
+**On every centerline:** `lane_type`, `lane_morphology` = `intersection`,
+`road_id`, `way_id`, `traffic_rule`, and a LineString through the junction.
 
-### Required attributes
+**On every sign or light:** `lane_type` = `regulatory_element`, `line_type` =
+`traffic_sign` or `traffic_light`, `line_sub` (`de306`, `de205`, `de206`,
+`de341`, the arrow codes…), and `re_id` matching a centerline's
+`traffic_rule`.
 
-**On every centerline:**
+Direction of travel comes from `way_id`. Run the converter's
+`correct_lane_direction` first, and make sure no road borders are missing —
+it skips any lane whose two borders are not both present.
 
-| Attribute | Must be | Used for |
-|---|---|---|
-| `lane_type` | `centerline` | Finding the lanes |
-| `lane_morphology` | `intersection` | Confirming you are at a junction |
-| `road_id` | filled | Goes into the `yield_to` value |
-| `way_id` | filled | Goes into the `yield_to` value, **and sets direction of travel** |
-| `traffic_rule` | the `re_id` of its sign, or empty | Linking the lane to its sign |
-| geometry | a LineString through the junction | Everything |
-
-**On every sign or light:**
-
-| Attribute | Must be | Used for |
-|---|---|---|
-| `lane_type` | `regulatory_element` | Finding them |
-| `line_type` | `traffic_sign` or `traffic_light` | Sign or light |
-| `line_sub` | `de306`, `de205`, `de206`, `de301`, `de1002-xx` … | Which rule applies |
-| `re_id` | filled, and matching a `traffic_rule` on a lane | The link to the lane |
-
-**On every road border:**
-
-| Attribute | Must be |
-|---|---|
-| `lane_type` | `road` |
-| `road_id`, `way_id` | filled |
-
-**Output field:** `yield_to` — created automatically if the layer does not
-have it.
-
-### Before you run: check lane direction is correct
-
-Lane direction comes from `way_id`. The converter's `correct_lane_direction`
-only fixes a lane when **both of its outer borders are present** in the data 
-if a border is missing it quietly skips that lane and leaves it drawn
-backwards.
-
-So before running this tool:
-
-1. Make sure `correct_lane_direction` has been run on the map.
-2. Make sure no road borders are missing at the junction.
-
-The tool checks direction again itself and warns you if a lane looks wrong,
-but it cannot fix a junction whose borders are not there.
-
-### Coordinate system
-
-The layer may be in degrees (EPSG:4326)  the tool reprojects to metres by
-itself and does **not** modify your layer.
+The layer may be in degrees; the tool reprojects to metres internally and does
+not modify your layer.
 
 ---
 
-## 3. How to use it
+## 3. The generated wait line
 
-1. QGIS → **Plugins → Python Console** (Ctrl+Alt+P)
-2. Click **Show Editor**
-3. Open `scripts/run_in_console.py`
-4. Set `PIPELINE_PATH` near the top — once only:
-   ```python
-   PIPELINE_PATH = r"/your/path/to/yield_to_pipeline"
-   ```
-5. **Select the intersection on the canvas** — drag a box round it
-6. Press **Run**
+Taken from the manual tool (`wait_line.py`):
 
-Nothing to type per junction.
+| | |
+|---|---|
+| Length | **2.5 m**, 1.25 m each side of the centerline |
+| Angle | **90°** to the centerline |
+| Measured to | the **first obstacle the car reaches**, whatever it is |
+| Gap | **30–35 cm**, from the whole line, not just its ends |
+| Never | crosses the thing it stops for |
 
-### The one switch
+Lane width and the ego lane's own borders play no part.
+
+**Which obstacle.** A car stops once, before whatever it meets first. Every
+target is turned into the thing that must not be entered — a lane becomes its
+near road border, a pedestrian or cycle crossing is itself — and the one the
+car reaches first is where the line goes. The others are listed in the note.
+
+**How the border is found.** Not by searching nearby lines. The map builder
+makes a centerline's `way_id` from its two boundary lines:
 
 ```python
-DRY_RUN = True      # print everything, write nothing   <- always start here
-DRY_RUN = False     # write yield_to and draw the yield lines
+centerline_way_id = int(f"{min(left_border, right_border)}12")
 ```
 
-### If your selection covers two junctions
+so `10012` belongs to border `100`, `20212` to border `202`. That is read back
+off the `way_id`, the partner border is the nearest remaining boundary of the
+same `road_id`, and of those two the one the car reaches first is the one it
+stops at. A border that fails this check is not used at all.
 
-They are not mixed. Each is processed separately, so you can select
-generously — or select several junctions at once.
+At a square crossing both ends land in the window. At an angled crossing they
+cannot — the far end is always further by the crossing angle — so the
+**nearest** end is what has to be in 20–50 cm.
+
+If no position works, the line is still placed at the closest spot and marked
+**REVIEW** in the console, with the measured numbers. Nothing is hidden.
+
+### Attributes written
+
+Every column of the source layer is created on the output layer. Only these
+carry a value:
+
+| Column | Value |
+|---|---|
+| `lane_type` | `regulatory_element` |
+| `line_type` | `traffic_sign` |
+| `line_sub` | `de341` (no brackets) |
+| `re_id` | next free number |
+| `yield_to` | same as the centerline it belongs to |
+| `routing` | `no` |
+| `related_centerline` | `road_id_way_id` of the centerline it was made for |
 
 ---
 
-## 4. How it works
+## 4. `yield_to` format
 
 ```
-   ┌─────────────────────────────────────────────┐
-   │  You select an intersection in QGIS         │
-   └───────────────────┬─────────────────────────┘
-                       │
-   ╔═══════════════════▼═════════════════════════╗
-   ║  1   READ THE DATA                          ║
-   ╚═══════════════════╤═════════════════════════╝
-      Keep lane_type = centerline
-      Keep lane_morphology = intersection
-      Reproject to metres if needed
-                       │
-   ╔═══════════════════▼═════════════════════════╗
-   ║  2   FIND THE ARMS                          ║
-   ╚═══════════════════╤═════════════════════════╝
-      Find the centre, group the lane ends
-      into arms  ->  N / E / S / W
-                       │
-   ╔═══════════════════▼═════════════════════════╗
-   ║  3   WHICH WAY DOES EACH LANE GO?           ║
-   ╚═══════════════════╤═════════════════════════╝
-      From way_id, checked against the road borders
-                       │
-      Each lane now has:  FROM arm X  ->  TO arm Y
-      and a turn:  left / straight / right
-                       │
-   ╔═══════════════════▼═════════════════════════╗
-   ║  4   WHAT CONTROLS THIS JUNCTION?           ║
-   ╚═══════════════════╤═════════════════════════╝
-      traffic_rule -> re_id -> line_sub
-                       │
-      ┌────────────────┼────────────────┐
-      │                │                │
-  traffic light?   306/205/206?     nothing?
-      │                │                │
- SIGNALISED      SIGN CONTROLLED  RIGHT BEFORE LEFT
-                       │
-   ╔═══════════════════▼═════════════════════════╗
-   ║  5   DO TWO LANES ACTUALLY MEET?            ║
-   ╚═══════════════════╤═════════════════════════╝
-      CROSS  - the paths cross
-      MERGE  - they end in the same lane
-      NONE   - they never meet  ->  NO YIELD, stop
-                       │
-   ╔═══════════════════▼═════════════════════════╗
-   ║  6   WHO GIVES WAY?                         ║
-   ╚═══════════════════╤═════════════════════════╝
-      Only for pairs that meet. First match wins:
-        1. different light phase  -> nobody yields
-        2. protected green arrow  -> nobody yields
-        3. higher priority sign   -> lower one yields
-        4. other is on my RIGHT   -> I yield
-        5. I turn left, other oncoming -> I yield
-                       │
-   ╔═══════════════════▼═════════════════════════╗
-   ║  7   WRITE IT OUT                           ║
-   ╚═══════════════════╤═════════════════════════╝
-      yield_to  =  "road_id''_way_id", ...
-      Draw the yield lines
-                       │
-   ┌───────────────────▼─────────────────────────┐
-   │  Done                                       │
-   └─────────────────────────────────────────────┘
+road_id_way_id,road_id_way_id
 ```
 
-**Step 5 happens before step 6.** A car can be on your right and you still do
-not give way because your paths never meet. A right turn leaves the junction
-straight away and never touches the traffic coming from the right.
+for example `108_10012,110_10012`.
 
-That one idea removes most special cases: four cars all turning right yield to
-nobody, and two opposing left turns pass each other without yielding.
+A **pedestrian or cycle crossing is written with its `road_id` alone**,
+because a crossing has no lane number.
+
+Only lanes this centerline **actually meets** are listed. Where a lane is
+split into several segments, only the segment whose path really crosses or
+merges with yours is included — the other segments are not.
 
 ---
 
-## 5. What you get in console
-
-The report opens by saying which rule set was chosen:
+## 5. How it decides who yields
 
 ```
-Control
-  Type        : UNSIGNALISED, NO PRIORITY SIGNS
-  Rule set    : RIGHT-BEFORE-LEFT (StVO 8)
+   Select an intersection
+            |
+   1  READ      keep lane_type = centerline, lane_morphology = intersection
+            |
+   2  ARMS     group the lane ends by direction -> N / E / S / W
+            |
+   3  DIRECTION  from way_id, checked against the road borders
+            |      each lane now has FROM arm -> TO arm, and left/straight/right
+            |
+   4  CONTROL   traffic_rule -> re_id -> line_sub
+            |
+            +--- traffic light? ------> SIGNALISED
+            +--- 306 / 205 / 206? ----> SIGN CONTROLLED
+            +--- nothing? ------------> RIGHT BEFORE LEFT
+            |
+   5  MEET?    for every pair of lanes:
+            |     CROSS  paths cross
+            |     MERGE  they end in the same lane
+            |     NONE   they never meet  ->  NO YIELD, stop here
+            |
+   6  WHO GIVES WAY?   only for pairs that meet, first match wins:
+            |     1. different light phase   -> nobody yields
+            |     2. green arrow (controlled turn) -> nobody yields
+            |     3. higher priority sign    -> the lower one yields
+            |     4. other is on my RIGHT    -> I yield
+            |     5. I turn left, other oncoming -> I yield
+            |
+   7  WRITE    yield_to + traffic_rule on the centerlines
+            |  wait lines onto a new layer
 ```
 
-then the result:
+**Step 5 runs before step 6.** A car can be on your right and you still do not
+give way, because your paths never meet. That is why four cars all turning
+right yield to nobody.
 
-```
-  yield_to
-    106/20012      E->S      -> "108''_10012","110''_10012"
-    110/20012      E->W      -> (empty)
-    106/10012      S->E      -> "110''_10012"
-```
+### Traffic lights
 
-Warnings appear when something needs checking — a missing sign, a lane whose
-direction looks wrong, or two lanes each told to yield to the other.
+| Situation | Result |
+|---|---|
+| Different signal phase | No yield — separated in time |
+| **Green arrow** (controlled left or right) | **Yields to nobody, pedestrians included** |
+| Normal green, turning | Yields to the crossing it turns into |
+| Normal green, straight | Yields to nobody |
+
+The green-arrow rule comes from the reference animation
+(`scripts/German Intersection Rules.html`). In the controlled-left step its
+own signal data holds **every pedestrian light at red** while the arrow is
+green. So a lane with a green arrow has the junction to itself.
+
+A lane only counts as having a green arrow when a matching directional signal
+is linked through its `traffic_rule`, and the arrow matches the turn it
+actually makes.
 
 ---
 
-## 6. Files you open
+## 6. Files
 
 | File | What for |
 |---|---|
-| `scripts/run_in_console.py` | **The file you run.** Settings at the top. |
-| `yield_pipeline/config.py` | Column names and sign codes, if the data changes. |
+| `scripts/run_in_console.py` | **The file you run.** |
+| `yield_pipeline/config.py` | Column names, sign codes, the 2.5 m / 20–50 cm numbers. |
 
-Everything else is the engine and does not need opening.
+Everything else is the engine.
+
+| Helper | What for |
+|---|---|
+| `scripts/run_geojson.py` | Run a junction from the GeoJSON with no QGIS — much faster for checking |
+| `scripts/audit_all.py` | Run every junction in a file and list the problems |
+| `tests/` | 43 checks against the rules in the animation |
+| `scripts/German Intersection Rules.html` | The animation the rules come from |
 
 ---
 
-## 7. Settings
+## 7. Settings worth knowing
 
 In `yield_pipeline/config.py`.
 
-| Setting | Default | Change it when |
+| Setting | Default | Meaning |
 |---|---|---|
-| `SchemaConfig` names | current export | The attribute table is renamed |
-| `yield_sign` | `("205",)` | Only 306/301/205/206 set priority. de341 is a marking. |
-| `conflict_clearance` | `1.0` m | Real conflicts are being missed on loosely drawn turns |
-| `item_template` | `{road_id}''_{way_id}` | The `yield_to` format changes |
-| `right_hand_traffic` | `True` | .... |
+| `width` | `2.5` | Wait-line length in metres |
+| `clearance_min` / `clearance_max` | `0.30` / `0.35` | Gap to the border |
+| `place_best_effort` | `True` | Still place a line when the window cannot be met, marked REVIEW |
+| `contact_window` | `6.0` | Only this much of the target lane counts near the crossing |
+| `assume_linked_arrow_clears_vru` | `True` | Green arrow holds the pedestrian lights |
+| `yield_sign` | `("205",)` | Only 306/301/205/206 set priority — de341 is a marking |
+| `right_hand_traffic` | `True` | `False` for UK / Ireland / Japan |
 
 ---
 
@@ -258,19 +238,18 @@ In `yield_pipeline/config.py`.
 |---|---|
 | Lane direction of travel | Done |
 | Right before left | Done |
-| Yield / stop / priority signs | Need to test the |
-| Priority path sign (1002-xx) | Written, **not tested** |
-| Traffic lights | Written, **not tested** |
-| Yield lines | Update needed |
-| Writing `yield_to` | Done |
-| Cycle lanes | **Not yet** — reported and needs to add |
-| Animation visualisation | **Done** — scripts/German Intersection Rules Animation.html |
-| Module in the Annotation & QC tool | **Not started** — runs from the QGIS console today |
-
+| Yield / stop / priority signs | Done |
+| Priority path sign (1002-xx) | Done, one plate per junction |
+| Traffic lights, controlled left / right | Logic done, **untested on real data** — the sample map has no signalised junction |
+| Wait-line generation | Done — see REVIEW notes for angled crossings |
+| Writing `yield_to` and `traffic_rule` | Done |
+| Cycle lanes | Reported and skipped |
+| Animation visualisation | `scripts/German Intersection Rules.html` |
+| Module in the Annotation & QC tool | Not started — runs from the QGIS console |
 
 ---
 
 ## 9. Requirements
 
 - QGIS 3.x with the Python console
-- No extra Python packages
+- `shapely` (`pip install shapely`) — used by the split-route joining

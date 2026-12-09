@@ -56,22 +56,20 @@ def partition_features(features: Sequence[dict], cfg: PipelineConfig
         lane_type = _str_attr(feat, s.lane_type).lower()
         line_type = _str_attr(feat, s.line_type).lower()
 
-        if lane_type == s.centerline_value.lower():
+        from .config import vru_kind
+        if vru_kind(feat.get('attributes',{}),s):
+            vru.append(feat)
+        elif lane_type == s.centerline_value.lower():
             centerlines.append(feat)
         elif lane_type == s.regulatory_element_value.lower():
             reg_elements.append(feat)
         elif lane_type in cfg.schema.road_border_values:
             borders.append(feat)
-        elif (lane_type in cfg.schema.crosswalk_values
-              or lane_type in cfg.schema.cycle_values
-              or line_type in cfg.schema.crosswalk_values
-              or line_type in cfg.schema.cycle_values):
-            vru.append(feat)
         else:
             key = lane_type or f"(no {s.lane_type} value)"
             unhandled[key] = unhandled.get(key, 0) + 1
 
-    for lane_type, count in sorted(unhandled.items()):
+    for lane_type, count in sorted(unhandled.items()) if cfg.rules.data_quality_warnings else []:
         warnings.append(
             f"{count} feature(s) with lane_type '{lane_type}' are not handled "
             f"by the pipeline and were skipped")
@@ -103,6 +101,11 @@ def build_reg_index(reg_features: Sequence[dict], cfg: PipelineConfig
     """re_id -> RegulatoryElement, with sign codes normalised."""
     s = cfg.schema
     index: Dict[str, RegulatoryElement] = {}
+    # In fresh mode a duplicate old de341 must not shadow a real sign/light.
+    # Put old waits first so real regulatory elements take precedence.
+    from .wait_lines import is_de341
+    if cfg.wait_lines.fresh_generation:
+        reg_features=sorted(reg_features,key=lambda f:not is_de341(f,cfg))
     for feat in reg_features:
         re_id = _str_attr(feat, s.re_id)
         if not re_id:
@@ -182,9 +185,20 @@ def classify_reg_elements(elements: Sequence[RegulatoryElement],
 
 # ------------------------------------------------------------------ arms ----
 
-def cluster_arms(bearings: Sequence[float], tolerance: float
-                 ) -> List[float]:
-    """Group endpoint bearings into arm bearings (circular mean per cluster)."""
+def cluster_arms(bearings: Sequence[float], tolerance: float,
+                 max_arms: int = 4) -> List[float]:
+    """Group endpoint bearings into arm bearings (circular mean per cluster).
+
+    A junction has 3 or 4 arms. More clusters than that means one arm got
+    split in two, which happens when a wide arm's lanes fan out far enough to
+    exceed the tolerance as seen from the junction centre. A split arm is not
+    a harmless cosmetic problem: it is why extra arms turn up named A5, A6,
+    and why a left turn can fail to find the arm opposite it and so never
+    gives way to oncoming traffic.
+
+    So after the first pass the closest pair of clusters is merged, again and
+    again, until at most `max_arms` remain.
+    """
     import math
 
     clusters: List[List[float]] = []
@@ -203,6 +217,17 @@ def cluster_arms(bearings: Sequence[float], tolerance: float
         first, last = _circular_mean(clusters[0]), _circular_mean(clusters[-1])
         if abs(geo.normalise_angle(first - last)) <= tolerance:
             clusters[0].extend(clusters.pop())
+
+    while max_arms and len(clusters) > max_arms:
+        best = None
+        for i in range(len(clusters)):
+            for j in range(i + 1, len(clusters)):
+                gap = abs(geo.normalise_angle(
+                    _circular_mean(clusters[i]) - _circular_mean(clusters[j])))
+                if best is None or gap < best[0]:
+                    best = (gap, i, j)
+        _, i, j = best
+        clusters[i].extend(clusters.pop(j))
 
     return [_circular_mean(c) for c in clusters]
 
@@ -366,9 +391,27 @@ def classify_turn(points: Sequence[geo.Point], cfg: PipelineConfig) -> TurnType:
     return TurnType.RIGHT if delta > 0 else TurnType.LEFT
 
 
+def movement_signal(feat, elements, turn, cfg):
+    """Only a matching, directly linked directional signal controls this movement."""
+    _, _, _, _, flags = classify_reg_elements(elements, cfg)
+    left = turn is TurnType.LEFT and flags["left_controlled"]
+    right = turn is TurnType.RIGHT and flags["right_controlled"]
+    if left or right:
+        return "protected", "linked directional signal"
+    raw = _attr(feat, "protected", False)
+    if str(raw).strip().lower() in ("true", "1", "yes"):
+        return "protected", "explicit legacy attribute"
+    if flags["normal"]:
+        return "permissive", "linked normal signal"
+    if flags["left_green"]:
+        return "unknown", "linked green arrow: phase not established"
+    return "unknown", "no matching linked signal"
+
+
 def build_junction(features: Sequence[dict],
                    cfg: PipelineConfig = DEFAULT_CONFIG) -> Junction:
     s = cfg.schema
+    from .wait_lines import is_de341
     (centerlines, reg_features, vru_features, border_features,
      warnings) = partition_features(features, cfg)
 
@@ -437,11 +480,12 @@ def build_junction(features: Sequence[dict],
 
         re_ids = linked_reg_ids(feat, cfg)
         elements = [reg_index[r] for r in re_ids if r in reg_index]
-        for missing in [r for r in re_ids if r not in reg_index]:
-            warnings.append(
-                f"centerline {_str_attr(feat, s.road_id)}/{_str_attr(feat, s.way_id)}:"
-                f" {s.traffic_rule} names re_id '{missing}' but no "
-                f"{s.regulatory_element_value} with that {s.re_id} is in the selection")
+        if cfg.rules.data_quality_warnings:
+            for missing in [r for r in re_ids if r not in reg_index]:
+                warnings.append(
+                    f"centerline {_str_attr(feat, s.road_id)}/{_str_attr(feat, s.way_id)}:"
+                    f" {s.traffic_rule} names re_id '{missing}' but no "
+                    f"{s.regulatory_element_value} with that {s.re_id} is in the selection")
         arm_elements.setdefault(entry, []).extend(elements)
 
         lane_raw = _attr(feat, s.lane_index)
@@ -450,6 +494,7 @@ def build_junction(features: Sequence[dict],
         except (TypeError, ValueError):
             lane_idx = 0
 
+        control, source = movement_signal(feat, elements, turn, cfg)
         movements.append(Movement(
             feature_id=str(_attr(feat, "fid", None)
                            or f"{_str_attr(feat, s.road_id)}/{_str_attr(feat, s.way_id)}"),
@@ -461,7 +506,9 @@ def build_junction(features: Sequence[dict],
             turn=turn,
             lane_index=lane_idx,
             signal_group=_str_attr(feat, s.signal_group) or None,
-            protected=bool(_attr(feat, "protected", False)),
+            protected=control == "protected",
+            signal_control=control,
+            signal_source=source,
             reg_ids=re_ids,
             raw=feat.get("attributes", {}),
             # Read the dot_path generated by correct_lane_direction.py
@@ -472,12 +519,42 @@ def build_junction(features: Sequence[dict],
         ))
 
     if cfg.rules.include_vru_crossings:
+        # One crossing, one arm. A crossing is often drawn as two or more
+        # parallel lines sharing a road_id, and the arm used to be picked for
+        # each line on its own, from the bearing of its own midpoint. Where a
+        # crossing sits near the boundary between two arm sectors, the halves
+        # came out on DIFFERENT arms - and since the arm decides which signal
+        # phase the crossing runs in, each half was then declared green for
+        # the half of the traffic that should have been clear of it. Berlin:
+        # crossing 9093 was given to a north-south arm for one way_id and an
+        # east-west arm for the other, so both the straight-through traffic
+        # and the turners were told to give way to the same crossing.
+        group_mid: Dict[str, list] = {}
+        for feat in vru_features:
+            pts = list(feat.get("geometry") or [])
+            if len(pts) < 2:
+                continue
+            key = _str_attr(feat, s.road_id) or str(id(feat))
+            group_mid.setdefault(key, []).extend([pts[0], pts[-1]])
+        group_arm = {
+            key: _arm_for_bearing(named, geo.bearing(
+                centre, (sum(p[0] for p in ends) / len(ends),
+                         sum(p[1] for p in ends) / len(ends))))
+            for key, ends in group_mid.items()}
         for feat in vru_features:
             pts = list(feat.get("geometry") or [])
             if len(pts) < 2:
                 continue
             mid = ((pts[0][0] + pts[-1][0]) / 2, (pts[0][1] + pts[-1][1]) / 2)
-            arm = _arm_for_bearing(named, geo.bearing(centre, mid))
+            key = _str_attr(feat, s.road_id) or str(id(feat))
+            arm = group_arm.get(key) or _arm_for_bearing(named,
+                                                         geo.bearing(centre, mid))
+            own = _arm_for_bearing(named, geo.bearing(centre, mid))
+            if own != arm:
+                warnings.append(
+                    f"crossing {key}/{_str_attr(feat, s.way_id)}: this line "
+                    f"points at arm {own} but the crossing as a whole sits on "
+                    f"arm {arm}; the crossing's own arm is used")
             movements.append(Movement(
                 feature_id=str(_attr(feat, "fid", None)
                                or f"{_str_attr(feat, s.road_id)}/{_str_attr(feat, s.way_id)}"),
@@ -488,6 +565,19 @@ def build_junction(features: Sequence[dict],
                 exit_arm=arm,
                 turn=TurnType.STRAIGHT,
                 is_vru=True,
+                signal_group=_str_attr(feat, s.signal_group) or None,
+                # A crossing's own traffic light was never read: only lanes
+                # got their regulatory elements. Carry them so the phase can
+                # come from the pedestrian signal where the map has one,
+                # instead of being guessed from which arm the crossing is on.
+                reg_ids=linked_reg_ids(feat, cfg),
+                signal_control=("signalised"
+                                if any((e.line_type or "").lower()
+                                       == s.traffic_light_value
+                                       for e in (reg_index.get(r) for r
+                                                 in linked_reg_ids(feat, cfg))
+                                       if e is not None)
+                                else "unknown"),
                 raw=feat.get("attributes", {}),
             ))
 

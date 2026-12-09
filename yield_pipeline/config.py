@@ -38,6 +38,11 @@ class SchemaConfig:
 
     # --- output ---------------------------------------------------------
     yield_to: str = "yield_to"
+    # Present on the source layer; a generated wait line carries "no".
+    routing_field: str = "routing"
+    # Added on generated wait lines so each one can be traced back to the
+    # centerline it belongs to, as road_id_way_id.
+    related_centerline_field: str = "related_centerline"
 
     # --- optional, used only when the column exists ----------------------
     # None of these are in the export yet. The pipeline infers each one from
@@ -66,16 +71,20 @@ class SchemaConfig:
     # context, not manoeuvres: they never get a yield_to value of their own.
     # They are used to locate the junction centre, which makes arm detection
     # far steadier than relying on centerline endpoints alone.
-    road_border_values: tuple = ("road", "road_border", "border", "roadedge")
+    # The way_id assigner calls these the compatible boundary types: a road
+    # segment can be bounded by road / cycle / road_cycle lines together.
+    road_border_values: tuple = ("road", "road_border", "border", "roadedge",
+                                 "lane_border", "cycle", "road_cycle")
 
     # CHANGED: widened, because the export's crossing lane_type is not yet
     # known. Add yours to whichever tuple fits; unknown lane_types are skipped
     # with a warning rather than silently ignored, so the log will name it.
     crosswalk_values: tuple = ("crosswalk", "pedestrian_crossing", "zebra",
                                "pedestrian", "walkway", "footpath",
-                               "pedestrian_markings", "pedestrian marking")
+                               "pedestrian_markings", "pedestrian_marking", "pedestrian marking")
     cycle_values: tuple = ("bicycle_crossing", "cycle_crossing", "bicycle",
-                           "cycleway", "bike_crossing", "cycle")
+                           "cycleway", "bike_crossing", "cycle", "cycle_lane",
+                           "road_cycle", "cycle_road", "road cycle")
 
     # traffic_rule may hold several re_ids in one cell. Any of these
     # characters separates them. The export shows single values (re_975), but
@@ -92,12 +101,28 @@ class SchemaConfig:
     null_values: tuple = ("null", "none", "nan", "", "na", "-")
 
 
+def vru_kind(attributes, schema):
+    """Recognise exact annotation tokens in all three classification fields."""
+    tokens=set()
+    for key in (schema.lane_type,schema.line_type,schema.line_sub):
+        for token in split_multi(attributes.get(key),schema.multi_value_separators):
+            tokens.add(_clean_token(token).lower().replace(' ','_').replace('-','_'))
+    if tokens.intersection(v.replace(' ','_').replace('-','_') for v in schema.crosswalk_values):
+        return 'pedestrian'
+    if tokens.intersection(v.replace(' ','_').replace('-','_') for v in schema.cycle_values):
+        return 'cycle'
+    return None
+
+
 @dataclass
 class OutputConfig:
     """How the yield_to cell is written."""
 
     # Item format:  road_id''_way_id   e.g.  106_20012
     item_template: str = "{road_id}_{way_id}"
+    # A pedestrian/cycle crossing is named by its road alone - it has no lane
+    # number of its own, so no way_id is written for it.
+    vru_item_template: str = "{road_id}"
     item_separator: str = ","
     quote_items: bool = False       # wrap each item in double quotes
     write_empty_as: str = ""       # what a non-yielding centerline gets
@@ -116,11 +141,22 @@ class SignCodes:
     priority_road: tuple = ("306",)             # Vorfahrtstrasse
     priority_at_next: tuple = ("301",)          # Vorfahrt (single junction)
     stop_sign: tuple = ("206",)               # Halt. Vorfahrt gewaehren
-    traffic_light: tuple = ("201", "1000",)     # Lichtzeichenanlage
+    # --- traffic lights ---------------------------------------------------
+    # A plain signal head. "redyellowgreen" is how the HD map spells it;
+    # de201/de1000 are the sign-code equivalents.
     traffic_light: tuple = ("201", "1000", "redyellowgreen")
+
+    # A directional signal: its own arrow head, so the turn runs in its own
+    # phase with the conflicting traffic AND pedestrian lights held at red.
+    # A movement only counts as controlled when one of these is linked
+    # through its traffic_rule AND the arrow matches the turn it makes.
     light_left_controlled: tuple = ("arrowleftredyellowgreen",)
+    light_right_controlled: tuple = ("arrowrightredyellowgreen",
+                                     "arrowrightyellowgreen")
+
+    # A bare green arrow plate (Gruenpfeil) is NOT a controlled phase - it
+    # permits a right turn after stopping, so it establishes nothing.
     light_left_green: tuple = ("arrowleftgreen",)
-    light_right_controlled: tuple = ("arrowrightredyellowgreen", "arrowrightyellowgreen")
 
     # ONLY the primary regulatory signs decide priority: 306, 205, 206 (and
     # 301). If none of those is present the junction is unsignalised and
@@ -257,13 +293,25 @@ class RuleConfig:
     # unless their geometries actually cross.
     opposing_lefts_conflict: bool = False
 
+    # Advisory notes about the data - a re_id named but not selected, a lane
+    # split whose join is unclear, an unrecognised lane_type. They say nothing
+    # about whether the yield rules came out right, so they are off. Turn them
+    # on when the map itself is being checked rather than the rules.
+    data_quality_warnings: bool = False
+
     # Include pedestrian / cycle crossing lanelets in yield_to.
     include_vru_crossings: bool = True
 
     # A protected arrow holds its crossing at red (reference scenario 3).
     # Scenario 4's prose says the opposite for the same situation - set this
     # False for that reading.
-    protected_clears_vru: bool = True
+    protected_clears_vru: bool = True  # legacy explicit protected flag
+    # A linked directional arrow (controlled left / controlled right) runs in
+    # its own phase with every conflicting pedestrian light held at red. The
+    # reference animation states this outright: in the controlled-left step the
+    # stage data is  peds: n/s/e/w all red  while the arrow is green. So a
+    # movement on a green arrow yields to nobody, pedestrians included.
+    assume_linked_arrow_clears_vru: bool = True
 
     # Signalised junctions: with no signal_group column, assume a two-phase
     # cycle pairing opposite arms.
@@ -274,12 +322,110 @@ class RuleConfig:
 
 
 @dataclass
+class WaitLineConfig:
+    """MP-468 - wait lines: re_id, link to centerline, yield_to.
+
+    A wait line is a regulatory element (lane_type=regulatory_element,
+    line_type=traffic_sign) drawn as a line across the lane where the car
+    waits. Its line_sub says which marking it is:
+
+        de341  Wartelinie  - wait line (give way, right-before-left)
+        de294  Haltlinie   - stop line (DE 206 stop sign, traffic lights)
+
+    For every centerline that has to give way the pipeline
+      1. finds its wait line - first one already named in traffic_rule,
+         then one drawn near the start of the centerline,
+      2. or creates one at the yield-line position, with a new re_id,
+      3. appends the wait line's re_id to the centerline's traffic_rule,
+      4. writes the centerline's yield_to onto the wait line.
+    """
+
+    enabled: bool = True
+    # Generate independently of existing annotations; legacy matching opt-in.
+    fresh_generation: bool = True
+
+    # line_sub codes that mark a regulatory element as a wait line.
+    codes: tuple = ("341",)
+
+    # line_sub written on a NEW wait line. Stop line where the arm has a
+    # stop sign or a light, wait line everywhere else.
+    new_code: str = "de341"
+    # Written literally into line_sub on a generated line, brackets included,
+    # to match how the source map spells its codes.
+    new_code_written: str = "de341"
+    routing_value: str = "no"
+    new_code_stop: str = "de294"  # legacy, never generated by planner
+    width: float = 2.5
+    clearance_min: float = 0.30
+    clearance_max: float = 0.35
+    slide_step: float = 0.025
+    # When no slide position gives 20-50 cm at BOTH ends, still place the line
+    # at the closest position found and flag it REVIEW, rather than producing
+    # nothing. During testing seeing a flagged line beats seeing no line.
+    place_best_effort: bool = True
+    # Clearance is measured only to the stretch of the target lane within this
+    # distance of the crossing point, so a parallel run of the same lane
+    # elsewhere cannot be mistaken for the thing being yielded to.
+    contact_window: float = 6.0
+    # How far from the crossing point a road border may sit and still count as
+    # the edge of the lane being yielded to.
+    border_search_radius: float = 12.0
+    # When an intersection lanelet is too short to hold a wait line, the
+    # marking belongs on the approach lane that feeds it. Two lane ends this
+    # close count as joined.
+    upstream_join_tolerance: float = 1.0
+    # The map builder appends this to min(border way_ids) to make a
+    # centerline way_id: borders 100 and 200 -> centerline 10012.
+    centerline_id_suffix: str = "12"
+    # How far an EXISTING line may differ before it is rejected rather than
+    # adopted as this movement's wait line.
+    existing_length_tolerance: float = 0.75      # metres off the 2.5 m length
+    existing_offset_tolerance: float = 2.0       # metres off this centerline
+    existing_angle_tolerance_deg: float = 20.0   # degrees off square
+    search_back: float = 12.0
+    future_second_line_spacing: float = 8.0  # both along route and shortest separation
+    enable_secondary: bool = False  # removed: downstream VRU second line
+    secondary_vehicle_border_clearance: float = 5.0  # strict greater-than
+    vehicle_length: float = 5.0
+    border_min_width: float = 2.5
+    border_max_width: float = 6.0
+    left_border_field: str = "left_border"
+    right_border_field: str = "right_border"
+    # The export writes codes in brackets: (de341).
+    line_sub_template: str = "({code})"
+
+    # New re_ids continue the highest number already in the layer, e.g.
+    # re_975 -> re_976. Prefix used when nothing in the layer has a number.
+    re_id_prefix: str = "re_"
+
+    # Matching an existing, unlinked wait line to a centerline (metres): the
+    # wait line must come within match_radius of the first entry_window
+    # metres of the centerline. Lanes are ~3.5 m apart, so keep this under
+    # half a lane plus a little, or a neighbour's wait line gets picked.
+    match_radius: float = 1.5
+    entry_window: float = 10.0
+
+    # A regulatory element shorter than this is a sign post, not a line.
+    min_length: float = 1.0
+
+    # Existing surveyed markings are NOT silently moved. The predicted
+    # position is a 2D estimate; review geometry warnings first.
+    geometry_warn_distance: float = 2.0
+    auto_align_existing: bool = False
+    max_auto_realign_distance: float = 3.0
+
+    # Layer new wait lines go into (created if missing, reused if present).
+    layer_name: str = "Wait lines"
+
+
+@dataclass
 class PipelineConfig:
     schema: SchemaConfig = field(default_factory=SchemaConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
     signs: SignCodes = field(default_factory=SignCodes)
     geometry: GeometryConfig = field(default_factory=GeometryConfig)
     rules: RuleConfig = field(default_factory=RuleConfig)
+    wait_lines: WaitLineConfig = field(default_factory=WaitLineConfig)
 
 
 DEFAULT_CONFIG = PipelineConfig()

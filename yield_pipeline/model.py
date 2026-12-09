@@ -111,6 +111,8 @@ class Movement:
     turn: TurnType
     lane_index: int = 0
     signal_group: Optional[str] = None
+    signal_control: str = "unknown"  # protected / permissive / unknown
+    signal_source: str = ""
     protected: bool = False            # has its own green arrow
     is_vru: bool = False               # pedestrian / cycle crossing
     reg_ids: List[str] = field(default_factory=list)

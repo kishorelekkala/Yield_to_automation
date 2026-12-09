@@ -83,6 +83,8 @@ def phase_of(junction: Junction, movement: Movement,
     """Which signal phase a movement runs in."""
     if movement.signal_group:
         return movement.signal_group
+    if movement.protected and movement.signal_source == "linked directional signal":
+        return "protected:" + movement.feature_id
     if not cfg.rules.assume_two_phase_when_unknown:
         return None
     # Default two-phase plan: opposite arms run together.
@@ -112,6 +114,16 @@ def crossing_is_open(junction: Junction, ego: Movement, crossing: Movement,
     never waits (it only ever meets the crossings on its own two arms, both
     red) while a turner does (it leaves across an arm that is red for cars).
     """
+    # Explicit simultaneous-green phase identifiers take precedence. A
+    # crossing without phase data must not be assumed red for a linked arrow.
+    if ego.signal_group and crossing.signal_group:
+        return ego.signal_group == crossing.signal_group
+    if ego.signal_source == "linked directional signal":
+        return not cfg.rules.assume_linked_arrow_clears_vru
+    if ego.signal_control == "unknown" and not ego.signal_group:
+        return True
+    if not cfg.rules.assume_two_phase_when_unknown:
+        return True
     return crossing.entry_arm not in phase_arms(junction, ego, cfg)
 
 
@@ -125,7 +137,9 @@ def resolve(ego: Movement, other: Movement, conflict: Conflict,
     if other.is_vru:
         if junction.signalised:
             # A protected arrow is only protected because the crossing is held.
-            if ego.protected and cfg.rules.protected_clears_vru:
+            if (ego.protected and cfg.rules.protected_clears_vru
+                    and ego.signal_source != "linked directional signal"
+                    and not (ego.signal_group and other.signal_group)):
                 return False, Reason.SIGNAL_PROTECTED
             if not crossing_is_open(junction, ego, other, cfg):
                 return False, Reason.SIGNAL_PHASE_SEPARATED
@@ -210,6 +224,27 @@ def evaluate(junction: Junction,
             bucket.append(rel.other)
 
     warnings = list(junction.warnings)
+    # A signalised crossing with no signal_group cannot be matched to a
+    # vehicle phase, so which traffic has to wait for it is worked out from
+    # which arm it sits on and a textbook two-phase plan. Say so: it is the
+    # reason a straight-through movement can be told to give way to a
+    # crossing that is in fact held at red.
+    guessed = sorted({f"{m.road_id}/{m.way_id}" for m in junction.movements
+                      if m.is_vru and not m.signal_group
+                      and m.signal_control == "signalised"})
+    if guessed and junction.signalised:
+        warnings.append(
+            "crossings " + ", ".join(guessed) + " have their own traffic "
+            "light but no signal_group, so their phase is inferred from the "
+            "arm they sit on; fill signal_group to decide it from the map")
+    for m in junction.movements:
+        if m.is_vru or not junction.signalised:
+            continue
+        if m.signal_control == "unknown" and cfg.rules.data_quality_warnings:
+            warnings.append(f"{m.road_id}/{m.way_id}: signal control unknown ({m.signal_source}); review phase")
+        if (m.signal_source == "linked directional signal" and not m.signal_group
+                and cfg.rules.data_quality_warnings):
+            warnings.append(f"{m.road_id}/{m.way_id}: directional phase inferred from linked arrow; pedestrian phase not established")
     warnings.extend(_sanity_checks(junction, relations))
 
     return PipelineResult(junction=junction, relations=relations,

@@ -18,9 +18,18 @@ Point = Tuple[float, float]
 
 
 def format_item(movement: Movement, cfg: PipelineConfig) -> str:
-    """One entry in a yield_to cell, e.g.  "4711''_880231" ."""
-    item = cfg.output.item_template.format(road_id=movement.road_id,
-                                           way_id=movement.way_id)
+    """One entry in a yield_to cell.
+
+    A vehicle lane is written  road_id_way_id  (e.g. 1026_10012).
+    A pedestrian or cycle crossing is written with its road_id ALONE, because
+    a crossing is identified by its road and has no lane number to give.
+    """
+    if movement.is_vru:
+        item = cfg.output.vru_item_template.format(road_id=movement.road_id,
+                                                   way_id=movement.way_id)
+    else:
+        item = cfg.output.item_template.format(road_id=movement.road_id,
+                                               way_id=movement.way_id)
     return f'"{item}"' if cfg.output.quote_items else item
 
 
@@ -30,40 +39,25 @@ def format_yield_to(targets: Sequence[Movement],
     if not targets:
         return cfg.output.write_empty_as
 
-    # Group cycle lanes by road_id to find the lowest way_id
-    cycle_groups = {}
+    from .config import vru_kind
+    # Original legacy annotation: pedestrian road_id, cycle road_id_way_id.
+    # Retain the current HD-map grouping of cycle ways by lowest way_id.
+    cycle_groups={}
+    def order(wid):
+        return (0,int(wid)) if str(wid).isdigit() else (1,str(wid))
     for t in targets:
-        lane_type = t.raw.get(cfg.schema.lane_type, "").lower()
-        if lane_type in cfg.schema.cycle_values:
-            rid = str(t.road_id)
-            wid_str = str(t.way_id)
-            # Compare numerically if possible, otherwise alphabetically
-            wid = int(wid_str) if wid_str.isdigit() else wid_str
-            if rid not in cycle_groups or wid < cycle_groups[rid]:
-                cycle_groups[rid] = wid
-
-    items = []
-    for target in targets:
-        lane_type = target.raw.get(cfg.schema.lane_type, "").lower()
-        
-        # Pedestrians: road_id only
-        if lane_type in cfg.schema.crosswalk_values:
-            item = str(target.road_id)
-            if cfg.output.quote_items:
-                item = f'"{item}"'
-            items.append(item)
-            
-        # Cycle lanes: road_id and the lowest way_id found for that road
-        elif lane_type in cfg.schema.cycle_values:
-            min_way_id = cycle_groups[str(target.road_id)]
-            item = cfg.output.item_template.format(road_id=target.road_id, way_id=min_way_id)
-            if cfg.output.quote_items:
-                item = f'"{item}"'
-            items.append(item)
-            
-        # Standard vehicles: default formatting
+        if vru_kind(t.raw,cfg.schema)=='cycle':
+            rid,wid=str(t.road_id),str(t.way_id)
+            if rid not in cycle_groups or order(wid)<order(cycle_groups[rid]):
+                cycle_groups[rid]=wid
+    items=[]
+    for t in targets:
+        kind=vru_kind(t.raw,cfg.schema)
+        if kind=='pedestrian': item=str(t.road_id)
+        elif kind=='cycle': item=cfg.output.item_template.format(road_id=t.road_id,way_id=cycle_groups[str(t.road_id)])
         else:
-            items.append(format_item(target, cfg))
+            items.append(format_item(t,cfg)); continue
+        items.append(f'"{item}"' if cfg.output.quote_items else item)
 
     if cfg.output.deduplicate:
         seen, unique = set(), []
@@ -91,6 +85,35 @@ def build_yield_to_map(result: PipelineResult,
     return out
 
 
+def yield_line_geometry(movement: Movement, result: PipelineResult,
+                        cfg: PipelineConfig = DEFAULT_CONFIG
+                        ) -> Tuple[Point, Point]:
+    """LEGACY diagnostic only. Never use as a regulatory wait line."""
+    g = cfg.geometry
+    earliest = float("inf")
+    for rel in result.relations:
+        if rel.ego is not movement:
+            continue
+        hits = geo.polyline_intersections(movement.geometry, rel.other.geometry)
+        for hit in hits:
+            earliest = min(earliest, geo.distance_along(movement.geometry, hit))
+        if not hits:
+            # merge case: use the closest approach between the two paths
+            for pa in geo.densify(movement.geometry, 2.0):
+                for pb in geo.densify(rel.other.geometry, 2.0):
+                    if geo.distance(pa, pb) <= g.conflict_clearance * 2:
+                        earliest = min(earliest,
+                                       geo.distance_along(movement.geometry, pa))
+                        break
+
+    total = geo.polyline_length(movement.geometry)
+    if earliest == float("inf"):
+        s = max(0.0, total * 0.25)
+    else:
+        s = max(0.0, earliest - g.yield_line_setback)
+    return geo.perpendicular_at(movement.geometry, s, g.yield_line_half_width)
+
+
 def build_yield_lines(result: PipelineResult,
                       cfg: PipelineConfig = DEFAULT_CONFIG
                       ) -> List[Dict]:
@@ -99,43 +122,13 @@ def build_yield_lines(result: PipelineResult,
     Placed a setback before the first point of conflict on that movement, so
     it lands at the hold line rather than inside the junction.
     """
-    g = cfg.geometry
-    conflicts = []
-    for rel in result.relations:
-        conflicts.append(rel)
-
     lines: List[Dict] = []
     for movement in result.junction.movements:
         targets = result.yield_to.get(movement.feature_id, [])
         if movement.is_vru or not targets:
             continue
 
-        # Earliest conflict point along this movement's own geometry.
-        earliest = float("inf")
-        for rel in result.relations:
-            if rel.ego is not movement:
-                continue
-            hits = geo.polyline_intersections(movement.geometry,
-                                              rel.other.geometry)
-            for hit in hits:
-                earliest = min(earliest, geo.distance_along(movement.geometry, hit))
-            if not hits:
-                # merge case: use the closest approach between the two paths
-                for pa in geo.densify(movement.geometry, 2.0):
-                    for pb in geo.densify(rel.other.geometry, 2.0):
-                        if geo.distance(pa, pb) <= cfg.geometry.conflict_clearance * 2:
-                            earliest = min(
-                                earliest,
-                                geo.distance_along(movement.geometry, pa))
-                            break
-
-        total = geo.polyline_length(movement.geometry)
-        if earliest == float("inf"):
-            s = max(0.0, total * 0.25)
-        else:
-            s = max(0.0, earliest - g.yield_line_setback)
-
-        p1, p2 = geo.perpendicular_at(movement.geometry, s, g.yield_line_half_width)
+        p1, p2 = yield_line_geometry(movement, result, cfg)
         lines.append({
             "feature_id": movement.feature_id,
             "road_id": movement.road_id,
@@ -166,7 +159,7 @@ def summarise(result: PipelineResult, cfg: PipelineConfig = DEFAULT_CONFIG) -> s
     out = [
         "Junction summary",
         f"  centre        : ({j.centre[0]:.2f}, {j.centre[1]:.2f})",
-        f"  control       : {'signalised' if j.signalised else 'sign / unregulated'}",
+        f"  control       : {control_str}",
         f"  arms          : " + ", ".join(
             f"{name}({arm.priority.name}"
             + (f", plate {arm.plate_variant}" if arm.plate_variant else "") + ")"
@@ -181,7 +174,59 @@ def summarise(result: PipelineResult, cfg: PipelineConfig = DEFAULT_CONFIG) -> s
                            key=lambda m: m.key):
         targets = result.yield_to.get(movement.feature_id, [])
         cell = format_yield_to(targets, cfg) or "(none)"
-        out.append(f"  {movement.key:<10} {movement.turn.value:<9} -> {cell}")
+        out.append(f"  {movement.key:<10} {movement.turn.value:<9} -> {cell}"
+                   + (f" [{movement.signal_control}: {movement.signal_source}]" if j.signalised else ""))
+        # Prove each target really is met. A yield entry is only ever created
+        # for a pair whose paths CROSS or MERGE, and the kind is shown here so
+        # that can be checked rather than taken on trust.
+        for target in targets:
+            kind = next((rel.conflict.value for rel in result.relations
+                         if rel.ego is movement and rel.other is target), "?")
+            name = (f"{target.road_id}" if target.is_vru
+                    else f"{target.road_id}_{target.way_id}")
+            what = ("pedestrian/cycle crossing" if target.is_vru
+                    else f"centerline {target.key}")
+            out.append(f"       meets {name:<14} {kind:<6} {what}")
+
+    # Left turns are the manoeuvre people check first, and "it did not yield
+    # to the oncoming car" is nearly always one of two things: the oncoming
+    # arm was not recognised as oncoming, or the paths were judged not to
+    # meet. Both are shown here rather than left to be guessed at.
+    from .rules import is_oncoming, approach_heading, relative_arm_angle
+    from .model import TurnType
+    lefts = [m for m in j.movements if not m.is_vru and m.turn is TurnType.LEFT]
+    if lefts:
+        out.append("")
+        out.append("left turns - do they give way to oncoming traffic?")
+        for mv in sorted(lefts, key=lambda m: m.key):
+            opposite = [n for n in j.arms
+                        if n != mv.entry_arm
+                        and is_oncoming(j, mv.entry_arm, n, cfg)]
+            if not opposite:
+                angles = ", ".join(
+                    f"{n}{relative_arm_angle(j, mv.entry_arm, n):+.0f}deg"
+                    for n in sorted(j.arms) if n != mv.entry_arm)
+                out.append(f"  {mv.key:<9} NO oncoming arm within "
+                           f"{cfg.geometry.ahead_max_deg:.0f}deg of straight ahead "
+                           f"({angles})")
+                continue
+            arm = opposite[0]
+            from_arm = [t.key for t in result.yield_to.get(mv.feature_id, [])
+                        if not t.is_vru and t.entry_arm == arm]
+            others = [m.key for m in j.movements
+                      if not m.is_vru and m.entry_arm == arm]
+            if from_arm:
+                out.append(f"  {mv.key:<9} yes - gives way to {', '.join(sorted(from_arm))}")
+            elif others:
+                why = sorted({d["reason"] for d in result.decisions
+                              if d.get("ego") == mv.key
+                              and d.get("other") in others
+                              and not d.get("yields")})
+                out.append(f"  {mv.key:<9} NO - oncoming arm is {arm} "
+                           f"({', '.join(others)}) but: "
+                           f"{'; '.join(why) or 'those movements were never compared'}")
+            else:
+                out.append(f"  {mv.key:<9} oncoming arm {arm} has no movement selected")
 
     if result.warnings:
         out.append("")
