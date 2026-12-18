@@ -1,0 +1,16 @@
+[general]
+name=Yield Automation
+qgisMinimumVersion=3.22
+description=Populate yield_to, link wait-line re_ids in traffic_rule, and generate de341 wait lines across an HD lane map layer (StVO).
+about=Finds every intersection in a layer from lane_morphology, resolves each one independently against right-before-left, priority signs, DE 1002 priority paths and traffic-light phases, generates de341 wait lines from your chosen starting FID and re_id, and writes updated yield_to and traffic_rule values into an unsaved edit session on the main layer for review before saving.
+version=3.6.0
+author=Motor Ai
+email=
+tracker=
+repository=
+homepage=
+category=Vector
+icon=icon.png
+experimental=False
+deprecated=False
+hasProcessingProvider=yes

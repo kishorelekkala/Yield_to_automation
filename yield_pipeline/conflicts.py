@@ -67,10 +67,22 @@ def classify_pair(a: Movement, b: Movement,
 
     # --- merge: both feed the same outgoing lane -----------------------
     if a.exit_lane_key == b.exit_lane_key:
-        point = _merge_point(a, b, g.point_snap)
-        return Conflict(a, b, ConflictType.MERGE, point,
-                        geo.distance_along(a.geometry, point) if point else None,
-                        geo.distance_along(b.geometry, point) if point else None)
+        point, gap = _merge_point(a, b, g.point_snap)
+        # Leaving by the same lane is not by itself a conflict: the two paths
+        # have to actually come together. Without this, any pair sharing an
+        # exit key was a merge however far apart they ran - 88_30012 and
+        # 86_40012 on LUP1 both leave by W#0, never come closer than 3.06 m,
+        # and one was told to give way to the other.
+        if point is not None and gap <= g.merge_max_gap:
+            return Conflict(a, b, ConflictType.MERGE, point,
+                            geo.distance_along(a.geometry, point),
+                            geo.distance_along(b.geometry, point))
+        # Not a merge - but sharing an exit lane does not rule out the paths
+        # genuinely crossing on the way to it, so fall through rather than
+        # answering NONE here. This branch used to return outright, which threw
+        # away real crossings: 100_20012 and 127_30012 on Geestland intersect
+        # and both leave by W#0, and the pair was reported as no conflict at
+        # all.
 
     # --- cross: geometries intersect -----------------------------------
     hits = geo.polyline_intersections(a.geometry, b.geometry)
@@ -121,7 +133,11 @@ def _closest_approach(a: Sequence, b: Sequence):
 
 
 def _merge_point(a: Movement, b: Movement, snap: float):
-    """Where two paths joining the same lane first come together."""
+    """Where two paths joining the same lane come together, and how close.
+
+    Returns (point, gap). The gap is what the caller needs: two lanes that
+    share an exit but run far apart never merge inside the junction.
+    """
     best = None
     best_d = float("inf")
     for pa in geo.densify(a.geometry, 2.0):
@@ -130,8 +146,8 @@ def _merge_point(a: Movement, b: Movement, snap: float):
             if d < best_d:
                 best_d, best = d, pa
             if d <= snap:
-                return pa
-    return best
+                return pa, d
+    return best, best_d
 
 
 def _vru_conflicts(movements: Sequence[Movement], cfg: PipelineConfig

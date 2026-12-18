@@ -307,16 +307,27 @@ def upstream_lane(movement: Movement, upstream, cfg
         return None
     start = movement.geometry[0]
     tol = cfg.wait_lines.upstream_join_tolerance
+    heading = geo.bearing(movement.geometry[0], movement.geometry[1])
     best = None
     for rec in upstream:
         pts = rec.get("geometry") or []
         if len(pts) < 2:
             continue
+        if str((rec.get("attributes") or {}).get("fid")) == movement.feature_id:
+            continue                       # never feed a lane into itself
         if geo.distance(pts[-1], start) <= tol:
-            d, head = geo.distance(pts[-1], start), pts
+            d, head = geo.distance(pts[-1], start), list(pts)
         elif geo.distance(pts[0], start) <= tol:
             d, head = geo.distance(pts[0], start), list(reversed(pts))
         else:
+            continue
+        # A lane that merely STARTS at the same point is the other branch of
+        # the split, not the lane before it. Both touch this lane's start, so
+        # the join point cannot tell them apart - the direction of travel
+        # can: a feeder is already going our way as it arrives, a sibling is
+        # heading off somewhere else.
+        arrival = geo.bearing(head[-2], head[-1])
+        if abs(geo.normalise_angle(arrival - heading)) > cfg.wait_lines.upstream_heading_deg:
             continue
         if best is None or d < best[0]:
             best = (d, rec, head)

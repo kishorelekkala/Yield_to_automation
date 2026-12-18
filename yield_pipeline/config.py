@@ -101,6 +101,32 @@ class SchemaConfig:
     null_values: tuple = ("null", "none", "nan", "", "na", "-")
 
 
+def road_ids_with_centerlines(features, schema) -> set:
+    """Road ids that carry a centerline of their own.
+
+    A cycle or road_cycle line on such a road is that carriageway's kerb, not a
+    path across it - the boundary happens to be shared with a cycle track,
+    which is what the lane_type is recording. A cycle line on a road with no
+    centerline is a facility in its own right and people ride on it.
+
+    Measured: in TEST_100 every one of the 364 cycle/road_cycle lines sits on a
+    road with a centerline, and treating them as crossings made 9882_10012
+    "give way" to four kerb lines it merely drives over on the way out. In
+    Berlin 110 of 113 road_cycle lines are kerbs but only 109 of 302 cycle
+    lines are, so the split has to be per feature, not per layer.
+    pedestrian_marking is never a kerb in any layer measured.
+    """
+    out = set()
+    for feat in features:
+        attrs = feat.get("attributes") or feat.get("properties") or {}
+        value = attrs.get(schema.lane_type)
+        if value is not None and str(value).strip().lower() == schema.centerline_value.lower():
+            road = attrs.get(schema.road_id)
+            if road is not None:
+                out.add(str(road).strip())
+    return out
+
+
 def vru_kind(attributes, schema):
     """Recognise exact annotation tokens in all three classification fields."""
     tokens=set()
@@ -170,6 +196,11 @@ class SignCodes:
     # junctions into signed ones.
     yield_sign: tuple = ("205",)
 
+    # DE 350 - Zebrastreifen. Marked pedestrian crossing. StVO 26 makes a
+    # driver give way to people on it whatever sign their own arm carries, so
+    # it is the one case the priority road does not clear.
+    zebra_crossing: tuple = ("350", "293")
+
     # Codes with no priority meaning need no entry here. Anything that is not
     # listed above is simply not a priority instruction, so it leaves the arm
     # UNREGULATED and right-before-left applies. The export's (de112) -
@@ -178,7 +209,40 @@ class SignCodes:
     # Zusatzzeichen 1002-xx: course of the priority road through the junction.
     supplementary_prefix: str = "1002"
 
-    # 1002 variant -> which arms the priority road connects.
+    # 1002 variant -> the course of the priority road, READ FROM THE ARM THAT
+    # CARRIES THE PLATE. The pictogram is the junction drawn from the driver's
+    # seat on that approach, so:
+    #
+    #     back  = the arm the plate stands on   ("unten")
+    #     front = the arm opposite it           ("oben")
+    #     left  = the driver's left             ("links")
+    #     right = the driver's right            ("rechts")
+    #
+    # A third entry, where there is one, is the stub arm of a T-junction
+    # ("Einmündung"). One junction therefore shows FOUR different variants,
+    # one per approach, all describing the same road - which is why a plate
+    # can only be read against its own arm.
+    plate_course: dict = field(default_factory=lambda: {
+        # crossroads (an Kreuzungen)
+        "1002-10": ("back", "left"),            # von unten nach links
+        "1002-11": ("front", "left"),           # von oben  nach links
+        "1002-20": ("back", "right"),           # von unten nach rechts
+        "1002-21": ("front", "right"),          # von oben  nach rechts
+        # T-junctions (an Einmündungen); third entry is the stub
+        "1002-12": ("back", "left", "front"),
+        "1002-13": ("back", "left", "right"),
+        "1002-14": ("front", "left", "back"),
+        "1002-22": ("back", "right", "front"),
+        "1002-23": ("back", "right", "left"),
+        "1002-24": ("front", "right", "back"),
+    })
+
+    # How far an arm may sit from dead ahead / 90 deg to either side and still
+    # take that role in the pictogram. Junctions are rarely square.
+    plate_role_tolerance_deg: float = 55.0
+
+    # Superseded by plate_course: these fixed compass pairs only ever read the
+    # sign correctly for a plate standing on the south approach.
     plate_variants: Dict[str, Dict[str, tuple]] = field(default_factory=lambda: {
         "1002-10": {"prio": ("S", "W"), "minors": ("N", "E")},
         "1002-11": {"prio": ("N", "W"), "minors": ("S", "E")},
@@ -204,6 +268,29 @@ class GeometryConfig:
     # Bearings within this many degrees are treated as the same arm.
     arm_cluster_tolerance_deg: float = 35.0
 
+    # Most arms a junction may have. 0 = no limit, decided by the tolerance
+    # above alone.
+    #
+    # This used to be 4, on the assumption that a junction has three or four
+    # arms. It does not: V2 holds 70 eight-arm junctions, and the cap merged
+    # real legs to hit the number. A merged arm carrying one DE 306 leg and
+    # one DE 205 leg collapses to YIELD, which is why 10200_10012 (DE 306) was
+    # made to give way to 10220_10012 (DE 205) by right-before-left, and why
+    # movements came out entering and leaving the same arm.
+    #
+    # It was added for phantom arms named A5 and A6 on Geestland, whose real
+    # cause was bearing distortion in EPSG:4326 - fixed since by working in
+    # UTM. Measured after that fix, lifting the cap changes nothing at all on
+    # Geestland and only touches junctions that genuinely have more legs.
+    max_arms: int = 0
+
+    # Follow a lanelet back through predecessors inside the junction to find
+    # where its driver actually came from. Past a split the lanelet is a short
+    # stub whose entry arm is only where its own line starts: at V2 junction
+    # 302, 10202_10012 reads S->A6 STRAIGHT on its own and A7->A6 RIGHT once
+    # joined to the lanelet feeding it.
+    follow_predecessor_approach: bool = True
+
     # Classifying a movement's turn from its heading change.
     straight_max_deg: float = 45.0     # |delta| below this -> STRAIGHT
     uturn_min_deg: float = 150.0       # |delta| above this -> U_TURN
@@ -216,13 +303,34 @@ class GeometryConfig:
     # Two vertices closer than this count as the same point.
     point_snap: float = 0.25
 
+    # Whole-layer discovery. A group of intersection lanelets spanning more
+    # than this is two junctions chained through a shared endpoint, and gets
+    # split rather than flagged - merging junctions is not acceptable. Measured
+    # across four layers, no genuine junction exceeded 58 m.
+    junction_max_span: float = 60.0
+
+    # How far outside a junction's bounding box to look for crossings.
+    vru_scope_margin: float = 25.0
+
     # A crossing closer than this to a shared exit is a merge, not a cross.
     merge_tail_tolerance: float = 3.0
+
+    # Two movements leaving by the same lane only merge if their paths
+    # actually meet. Sharing a destination is not enough: 88_30012 and
+    # 86_40012 on LUP1 both leave by W#0 and never come closer than 3.06 m,
+    # and the old 4.0 m window called that a merge and made one give way to
+    # the other. Measured across four layers, 609 of 751 merges touch outright
+    # and the rest sit mostly beyond 2 m, so the cut is clean.
+    merge_max_gap: float = 0.25
 
     # Paths that never strictly cross but pass this close still conflict -
     # a vehicle has width. Raise it for coarsely drawn maps, lower it if the
     # log reports conflicts between movements that clearly never meet.
-    conflict_clearance: float = 1.0
+    # Zero: two centerlines yield only when they actually meet. A near-tangent
+    # pass is not a conflict however close it runs - that was the rule that
+    # kept producing yields between lanes which never touch. Raise it only if
+    # a map is drawn so coarsely that real crossings miss each other.
+    conflict_clearance: float = 0.0
 
     # Yield line placement: how far back from the first conflict point, and
     # half-width either side of the centerline.
@@ -267,6 +375,26 @@ class GeometryConfig:
     # ahead of anything inferred from geometry. The geometric lane-side rule
     # is kept as a cross-check and as the fallback for way_ids that do not
     # match the convention.
+    # Which side of its lane the border named by the way_id sits on.
+    # Derived from the scenario table in way_id_lane_assigner.py: each chain
+    # is listed rightmost to leftmost in the frame of its first lane, and the
+    # sign of a lane_number says whether that lane runs with that frame or
+    # against it. All 23 scenarios agree, with no contradictions.
+    #
+    # This replaces the old forward/reverse prefix table, which read those
+    # two families as map +x and -x - so the same lane changed direction when
+    # the map was rotated, and gave no answer at all on a north-south road.
+    named_border_side: dict = field(default_factory=lambda: {
+        "100": "right", "101": "right", "102": "right", "103": "right",
+        "400": "right", "401": "right", "402": "right", "403": "right",
+        "404": "right",
+        "300": "right",
+        "800": "right", "801": "right", "802": "right", "803": "right",
+        "200": "left", "201": "left", "202": "left", "203": "left",
+        "204": "left",
+        "700": "left",
+    })
+
     use_way_id_convention: bool = True
     way_id_prefix_digits: int = 3
     way_id_forward_prefixes: tuple = (100, 101, 102, 103,
@@ -306,12 +434,43 @@ class RuleConfig:
     # Scenario 4's prose says the opposite for the same situation - set this
     # False for that reading.
     protected_clears_vru: bool = True  # legacy explicit protected flag
+
+    # At an unsignalised junction, a driver going straight along the priority
+    # road (DE 306 / DE 301, or the lane a DE 1002 plate draws the road
+    # through) does not give way to people crossing an arm. Turning off it
+    # they do, because they cut the crossing at an angle, and on DE 205 or
+    # DE 206 they give way whichever way they go.
+    #
+    # A DE 350 Zebrastreifen on the lane overrides this: StVO 26 gives the
+    # crossing to the pedestrian whatever the driver's own arm carries.
+    priority_road_clears_straight_vru: bool = True
+
+    # ... except for a marked pedestrian crossing, which a driver gives way to
+    # whatever their own arm carries (StVO 26). Every pedestrian_marking counts
+    # as one: in TEST_100 all 552 are identical - line_thin/solid, no re_id, no
+    # traffic_rule - so nothing in the data separates a zebra from a plain
+    # crossing, and the safe reading is that they all are. The priority-road
+    # exemption therefore only clears standalone cycle facilities.
+    pedestrian_crossings_override_priority: bool = True
+
+    # At a sign-controlled junction a bike lane is judged like any other
+    # stream: it carries the sign of the road it runs along. Not at a
+    # signalised one - there the phase decides.
+    bike_lanes_follow_the_ladder: bool = True
+
+    # A junction where some lanes carry a traffic light and others carry a
+    # priority sign instead is not one regime or the other, so it is reported
+    # rather than answered.
+    block_mixed_light_and_sign: bool = True
     # A linked directional arrow (controlled left / controlled right) runs in
     # its own phase with every conflicting pedestrian light held at red. The
     # reference animation states this outright: in the controlled-left step the
     # stage data is  peds: n/s/e/w all red  while the arrow is green. So a
     # movement on a green arrow yields to nobody, pedestrians included.
     assume_linked_arrow_clears_vru: bool = True
+    # How far off parallel a crossing or cycle path may be and still count as
+    # running beside a lane, when borrowing that lane's signal phase.
+    vru_parallel_deg: float = 35.0
 
     # Signalised junctions: with no signal_group column, assume a two-phase
     # cycle pairing opposite arms.
@@ -374,6 +533,10 @@ class WaitLineConfig:
     # marking belongs on the approach lane that feeds it. Two lane ends this
     # close count as joined.
     upstream_join_tolerance: float = 1.0
+    # A candidate feeder must already be travelling our way as it arrives,
+    # within this many degrees. Without it the other branch of a split, which
+    # touches the same point, gets picked and driven backwards.
+    upstream_heading_deg: float = 60.0
     # The map builder appends this to min(border way_ids) to make a
     # centerline way_id: borders 100 and 200 -> centerline 10012.
     centerline_id_suffix: str = "12"

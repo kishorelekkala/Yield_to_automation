@@ -52,13 +52,28 @@ def partition_features(features: Sequence[dict], cfg: PipelineConfig
     centerlines, reg_elements, vru, borders, warnings = [], [], [], [], []
     unhandled: Dict[str, int] = {}
 
+    from .config import road_ids_with_centerlines, vru_kind
+    carriageways = road_ids_with_centerlines(features, s)
+
     for feat in features:
         lane_type = _str_attr(feat, s.lane_type).lower()
         line_type = _str_attr(feat, s.line_type).lower()
 
-        from .config import vru_kind
-        if vru_kind(feat.get('attributes',{}),s):
+        # A bicycle lane is two linestrings sharing a road_id, lane_type
+        # cycle or road_cycle, with no centerline of their own. road_cycle
+        # means that edge is SHARED with a vehicle lane - so it is both the
+        # bike lane's boundary and the carriageway's, and it has to be in
+        # both lists. Road 8216 in V2 is 100=cycle, 101=road_cycle,
+        # 102=road, 10112=centerline: the bike lane lies between 100 and 101,
+        # the carriageway between 101 and 102, and the centerline's way_id
+        # names 101 as its own border.
+        #
+        # An earlier version treated these as kerbs whenever the road had a
+        # centerline, which made every bike lane in V2 and TEST_100 invisible.
+        if vru_kind(feat.get('attributes', {}), s):
             vru.append(feat)
+            if lane_type in s.road_border_values:
+                borders.append(feat)
         elif lane_type == s.centerline_value.lower():
             centerlines.append(feat)
         elif lane_type == s.regulatory_element_value.lower():
@@ -135,10 +150,15 @@ def linked_reg_ids(feature: dict, cfg: PipelineConfig) -> List[str]:
 def classify_reg_elements(elements: Sequence[RegulatoryElement],
                           cfg: PipelineConfig
                           ) -> Tuple[PriorityClass, Optional[str], bool, bool, dict]:
-    """Return (class, plate_variant, is_signal, had_explicit_sign, signals_dict)."""
+    """Return (class, plate_variants, is_signal, had_explicit_sign, signals).
+
+    Every 1002 plate on the approach is returned, not just the last one seen:
+    the plates belong to individual lanes, and two lanes on one approach that
+    disagree are a data error the caller has to be able to report.
+    """
     codes = cfg.signs
     priority = PriorityClass.UNREGULATED
-    plate: Optional[str] = None
+    plates: List[str] = []
     is_signal = False
     explicit = False
     
@@ -177,10 +197,10 @@ def classify_reg_elements(elements: Sequence[RegulatoryElement],
             explicit = True
             
         variant = elem.plate_variant(codes.supplementary_prefix)
-        if variant:
-            plate = variant
+        if variant and variant not in plates:
+            plates.append(variant)
 
-    return priority, plate, is_signal, explicit, signals
+    return priority, tuple(plates), is_signal, explicit, signals
 
 
 # ------------------------------------------------------------------ arms ----
@@ -189,15 +209,12 @@ def cluster_arms(bearings: Sequence[float], tolerance: float,
                  max_arms: int = 4) -> List[float]:
     """Group endpoint bearings into arm bearings (circular mean per cluster).
 
-    A junction has 3 or 4 arms. More clusters than that means one arm got
-    split in two, which happens when a wide arm's lanes fan out far enough to
-    exceed the tolerance as seen from the junction centre. A split arm is not
-    a harmless cosmetic problem: it is why extra arms turn up named A5, A6,
-    and why a left turn can fail to find the arm opposite it and so never
-    gives way to oncoming traffic.
-
-    So after the first pass the closest pair of clusters is merged, again and
-    again, until at most `max_arms` remain.
+    Clusters closer together than the tolerance are one arm whose lanes fan
+    out; beyond it they are separate legs. With `max_arms` set, the closest
+    pair is merged repeatedly until at most that many remain - which is only
+    right when the number is actually known. It defaults to no limit, because
+    a junction does not have to have four arms and forcing it to destroys
+    real ones. See GeometryConfig.max_arms.
     """
     import math
 
@@ -318,10 +335,65 @@ def way_id_says_reversed(way_id: str, pts: Sequence[geo.Point],
     return drawn_increasing_x != wants_increasing_x
 
 
+def border_side_says_reversed(way_id: str, road_id: str,
+                              pts: Sequence[geo.Point], borders,
+                              cfg: PipelineConfig
+                              ) -> Tuple[Optional[bool], Optional[str]]:
+    """Direction from which side the lane's OWN named border sits on.
+
+    A centerline's way_id is min(left_border, right_border) + "12", so it
+    names one of its two borders. The assigner's scenario table fixes which
+    side that border lies on - every chain is listed rightmost to leftmost in
+    the frame of its first lane, and the sign of each lane_number says which
+    lanes run with that frame and which against it. Working that through all
+    23 scenarios gives one side per border number, with no contradictions.
+
+    Unlike the old prefix table this says nothing about the map's axes. It
+    compares the lane with a line lying beside it, so it holds at any road
+    angle - a north-south road is read exactly as well as an east-west one.
+
+    Returns (flip?, why-not) - the second only when it cannot answer.
+    """
+    g = cfg.geometry
+    prefix = str(way_id or "")
+    suffix = cfg.wait_lines.centerline_id_suffix
+    if not prefix.endswith(suffix):
+        return None, None
+    prefix = prefix[: -len(suffix)]
+    want = g.named_border_side.get(prefix)
+    if want is None:
+        return None, None
+
+    s = cfg.schema
+    match = [b for b in borders
+             if str((b.get("attributes") or {}).get(s.way_id) or "") == prefix
+             and str((b.get("attributes") or {}).get(s.road_id) or "") == str(road_id)]
+    if not match:
+        return None, (f"border {prefix} of this road is not in the selection, "
+                      f"so the direction had to be read from the geometry "
+                      f"instead - select that border line too")
+
+    mid = len(pts) // 2
+    here = pts[max(0, mid - 1)]
+    head = geo.bearing(here, pts[min(len(pts) - 1, mid + 1)])
+    best, best_d = None, None
+    for b in match:
+        for q in geo.densify(b.get("geometry") or [], 1.0):
+            d = geo.distance(here, q)
+            if best_d is None or d < best_d:
+                best, best_d = q, d
+    if best is None:
+        return None, None
+    rel = geo.normalise_angle(geo.bearing(here, best) - head)
+    drawn_side = "right" if rel > 0 else "left"
+    return drawn_side != want, None
+
+
 def orient_movement(pts: List[geo.Point], centre: geo.Point,
                     named: Dict[str, float], cfg: PipelineConfig,
-                    way_id: str = "") -> Tuple[List[geo.Point], str,
-                                               Optional[str]]:
+                    way_id: str = "", road_id: str = "",
+                    borders=()) -> Tuple[List[geo.Point], str,
+                                         Optional[str]]:
     if not cfg.geometry.infer_travel_direction:
         return pts, "digitised order", None
 
@@ -344,9 +416,25 @@ def orient_movement(pts: List[geo.Point], centre: geo.Point,
     else:
         geom_flip, geom_how = None, None
 
-    way_flip = way_id_says_reversed(way_id, pts, cfg)
-    if way_flip is not None:
+    # The border rule first: it is the only one of the three that is read
+    # from the road itself rather than from the map's axes.
+    side_flip, side_gap = border_side_says_reversed(
+        way_id, road_id, pts, borders, cfg)
+    if side_flip is not None:
+        how = "named border" + (" (reversed)" if side_flip else "")
         note = None
+        if geom_flip is not None and geom_flip != side_flip:
+            how = "named border, lane position disagrees" + (
+                " (reversed)" if side_flip else "")
+            note = (f"way_id {way_id} and the lane's position on the road "
+                    f"disagree; following the border the way_id names")
+        return (list(reversed(pts)) if side_flip else pts), how, note
+
+    # The named border was not in the selection: say which one, so it can be
+    # added rather than the lane being guessed at.
+    way_flip = way_id_says_reversed(way_id, pts, cfg) if cfg.geometry.use_way_id_convention else None
+    if way_flip is not None:
+        note = side_gap
         how = "way_id" + (" (reversed)" if way_flip else "")
         if geom_flip is not None and geom_flip != way_flip:
             how = "way_id, geometry disagrees" + (" (reversed)" if way_flip else "")
@@ -358,7 +446,7 @@ def orient_movement(pts: List[geo.Point], centre: geo.Point,
     if geom_flip is not None:
         suffix = " (reversed)" if geom_flip else ""
         return ((list(reversed(pts)) if geom_flip else pts),
-                geom_how + suffix, None)
+                geom_how + suffix, side_gap)
 
     return pts, "digitised order (fallback)", (
         "both ends sit on the road axis, so the direction of travel could not "
@@ -441,7 +529,8 @@ def build_junction(features: Sequence[dict],
     for line in geometries:
         endpoint_bearings.append(geo.bearing(centre, line[0]))
         endpoint_bearings.append(geo.bearing(centre, line[-1]))
-    arm_bearings = cluster_arms(endpoint_bearings, cfg.geometry.arm_cluster_tolerance_deg)
+    arm_bearings = cluster_arms(endpoint_bearings, cfg.geometry.arm_cluster_tolerance_deg,
+                               cfg.geometry.max_arms)
     named = name_arms(arm_bearings)
 
     movements: List[Movement] = []
@@ -463,7 +552,8 @@ def build_junction(features: Sequence[dict],
             how = "direction column"
         else:
             pts, how, note = orient_movement(
-                pts, centre, named, cfg, _str_attr(feat, s.way_id))
+                pts, centre, named, cfg, _str_attr(feat, s.way_id),
+                _str_attr(feat, s.road_id), border_features)
             if note:
                 warnings.append(
                     f"centerline {_str_attr(feat, s.road_id)}/"
@@ -488,6 +578,17 @@ def build_junction(features: Sequence[dict],
                     f"{s.regulatory_element_value} with that {s.re_id} is in the selection")
         arm_elements.setdefault(entry, []).extend(elements)
 
+        # The sign on THIS lane. An arm is not reliably one road: at V2
+        # junction 302 every one of the eight arms carries a DE 306 lane and a
+        # DE 205 lane at once, so the arm's class is whichever element is read
+        # last and the DE 306 is lost. That is why 10200_10012 (DE 306) was
+        # made to give way to 10220_10012 (DE 205).
+        lane_priority = None
+        if elements:
+            _p, _pl, _sig, _explicit, _s = classify_reg_elements(elements, cfg)
+            if _explicit and not _sig:
+                lane_priority = _p
+
         lane_raw = _attr(feat, s.lane_index)
         try:
             lane_idx = int(lane_raw) if lane_raw not in (None, "") else 0
@@ -507,8 +608,11 @@ def build_junction(features: Sequence[dict],
             lane_index=lane_idx,
             signal_group=_str_attr(feat, s.signal_group) or None,
             protected=control == "protected",
+            at_zebra_crossing=any(
+                e.has_code(cfg.signs.zebra_crossing) for e in elements),
             signal_control=control,
             signal_source=source,
+            own_priority=lane_priority,
             reg_ids=re_ids,
             raw=feat.get("attributes", {}),
             # Read the dot_path generated by correct_lane_direction.py
@@ -584,7 +688,7 @@ def build_junction(features: Sequence[dict],
     arms: Dict[str, Arm] = {}
     signalised = False
     for name, brg in named.items():
-        priority, plate, is_signal, explicit, signals = classify_reg_elements(
+        priority, plates, is_signal, explicit, signals = classify_reg_elements(
             arm_elements.get(name, []), cfg)
         signalised = signalised or is_signal
         arms[name] = Arm(
@@ -592,7 +696,8 @@ def build_junction(features: Sequence[dict],
             bearing_deg=brg,
             priority=PriorityClass.SIGNALISED if is_signal else priority,
             reg_elements=arm_elements.get(name, []),
-            plate_variant=plate,
+            plate_variant=plates[0] if plates else None,
+            plate_variants=plates,
             explicit_sign=explicit,
             signal_normal=signals["normal"],
             signal_left_controlled=signals["left_controlled"],
@@ -607,6 +712,9 @@ def build_junction(features: Sequence[dict],
     junction.has_controlled_right = any(a.signal_right_controlled for a in junction.arms.values())
     junction.has_left_green = any(a.signal_left_green for a in junction.arms.values())
     
+    _resolve_real_approaches(junction, cfg)
+    _inherit_lane_priority_across_splits(junction, cfg)
+    _assign_vru_source_arms(junction, cfg)
     _apply_plate(junction, cfg)
     _check_consistency(junction, cfg)
     return junction
@@ -614,34 +722,135 @@ def build_junction(features: Sequence[dict],
 
 # ------------------------------------------------- Epic 4: 1002-xx plate ----
 
+def plate_roles(junction: Junction, arm_name: str,
+                cfg: PipelineConfig) -> Dict[str, str]:
+    """Which arm plays each part of the pictogram, seen from `arm_name`.
+
+    The driver stands on that approach facing the junction, so the arm
+    opposite is 'front', the one 90 deg to the left is 'left' and 90 deg to
+    the right is 'right'. Junctions are rarely square, hence the tolerance.
+    """
+    here = junction.arms[arm_name]
+    want = {"front": 180.0, "left": 90.0, "right": -90.0}
+    roles: Dict[str, str] = {"back": arm_name}
+
+    # Every (arm, role) pair, cheapest first, each arm and each role used
+    # once. An arm whose best role is already taken falls back to its next
+    # best instead of being dropped.
+    #
+    # It used to take the first claim and discard the loser outright: on a
+    # skewed junction the W arm's closest role was 'front', N was closer, and
+    # W then never fell back to 'right' - so 'right' went missing and every
+    # back-to-right plate on that approach was thrown away as "names an arm
+    # this junction does not have".
+    pairs = []
+    for name, arm in junction.arms.items():
+        if name == arm_name:
+            continue
+        rel = geo.normalise_angle(arm.bearing_deg - here.bearing_deg)
+        for role, target in want.items():
+            off = abs(geo.normalise_angle(rel - target))
+            if off <= cfg.signs.plate_role_tolerance_deg:
+                pairs.append((off, role, name))
+    pairs.sort()
+    used_arms = set()
+    for _off, role, name in pairs:
+        if role in roles or name in used_arms:
+            continue
+        roles[role] = name
+        used_arms.add(name)
+    return roles
+
+
+def read_plate(junction: Junction, arm_name: str, variant: str,
+               cfg: PipelineConfig):
+    """(priority arms, stub arm) that this plate names, or None.
+
+    The plate is read against the arm that carries it. The same priority road
+    shows a different variant on every approach, so a junction-wide variant
+    is a category error - one is decoded per arm and the answers compared.
+    """
+    course = cfg.signs.plate_course.get(variant)
+    if not course:
+        return None
+    roles = plate_roles(junction, arm_name, cfg)
+    ends = [roles.get(r) for r in course[:2]]
+    if any(e is None for e in ends):
+        return None
+    stub = roles.get(course[2]) if len(course) > 2 else None
+    return frozenset(ends), stub
+
+
 def _apply_plate(junction: Junction, cfg: PipelineConfig) -> None:
-    variants = {arm.plate_variant for arm in junction.arms.values() if arm.plate_variant}
-    if not variants:
-        return
-    if len(variants) > 1:
-        junction.warnings.append(
-            f"more than one 1002 variant on this junction: {sorted(variants)} "
-            f"- using '{sorted(variants)[0]}'")
-    variant = sorted(variants)[0]
-    spec = cfg.signs.plate_variants.get(variant)
-    if not spec:
-        junction.warnings.append(f"unknown supplementary plate variant '{variant}'")
+    votes: Dict[frozenset, List[str]] = {}
+    for name, arm in junction.arms.items():
+        for variant in (arm.plate_variants or ()):
+            if variant not in cfg.signs.plate_course:
+                junction.warnings.append(
+                    f"arm {name}: unknown supplementary plate variant '{variant}'")
+                continue
+            read = read_plate(junction, name, variant, cfg)
+            if read is None:
+                junction.warnings.append(
+                    f"arm {name}: plate {variant} names an arm this junction "
+                    f"does not have; ignored")
+                continue
+            votes.setdefault(read[0], []).append(f"{name}:{variant}")
+        if len(set(arm.plate_variants or ())) > 1:
+            junction.warnings.append(
+                f"arm {name} carries more than one 1002 plate "
+                f"{sorted(set(arm.plate_variants))} - lanes on one approach "
+                f"share a viewpoint, so they should agree")
+    if not votes:
         return
 
-    prio_arms = set(spec["prio"])
+    best = max(votes, key=lambda road: len(votes[road]))
+    if len(votes) > 1:
+        detail = "; ".join(
+            f"{'-'.join(sorted(road))} from {', '.join(who)}"
+            for road, who in sorted(votes.items(), key=lambda kv: -len(kv[1])))
+        junction.warnings.append(
+            f"the 1002 plates disagree about the priority road: {detail} "
+            f"- using {'-'.join(sorted(best))}; check the arms of the "
+            f"outvoted plates")
+
+    # The plate hangs on every lane of the approach, but it draws ONE course.
+    # Only the lanes that actually travel that course carry the priority road
+    # through the junction, and they get the claim - not their neighbours on
+    # the same approach heading somewhere else.
+    for mv in junction.movements:
+        if mv.is_vru:
+            continue
+        if {mv.entry_arm, mv.exit_arm} == set(best):
+            mv.on_priority_course = True
+
+    prio_arms = set(best)
     for name, arm in junction.arms.items():
         if arm.priority == PriorityClass.SIGNALISED:
             continue
-        if name in prio_arms:
+        on_road = name in prio_arms
+        # An arm on the priority road must see the course start at its own
+        # side ("von unten"), i.e. a -10 or -20 plate. An arm off it must see
+        # -11 or -21. That falls straight out of the geometry, so a mismatch
+        # is a sign or a plate on the wrong lane.
+        for variant in (arm.plate_variants or ()):
+            course = cfg.signs.plate_course.get(variant)
+            if course and ("back" in course[:2]) != on_road:
+                junction.warnings.append(
+                    f"arm {name}: plate {variant} reads as "
+                    f"{'on' if 'back' in course[:2] else 'off'} the priority "
+                    f"road, but the junction's plates put the road through "
+                    f"{'-'.join(sorted(prio_arms))}")
+        if on_road:
             if not arm.explicit_sign:
                 arm.priority = PriorityClass.PRIORITY
             elif arm.priority != PriorityClass.PRIORITY:
                 junction.warnings.append(
-                    f"arm {name}: plate {variant} puts the priority road through "
-                    f"this arm but its own sign says {arm.priority.name}")
-        else:
-            if not arm.explicit_sign:
-                arm.priority = PriorityClass.YIELD
+                    f"arm {name}: the 1002 plates put the priority road "
+                    f"through this arm but its own sign says "
+                    f"{arm.priority.name}")
+        elif not arm.explicit_sign:
+            arm.priority = PriorityClass.YIELD
 
 
 def _check_consistency(junction: Junction, cfg: PipelineConfig) -> None:
@@ -673,3 +882,281 @@ def _check_consistency(junction: Junction, cfg: PipelineConfig) -> None:
             f"do not, so {unsigned} are being treated as the priority arms by "
             f"default. Check that against the junction: if {unsigned} should "
             f"also give way, the give-way marking is missing from the data")
+
+def _resolve_real_approaches(junction, cfg) -> None:
+    """Follow each lanelet back to where its driver actually came from.
+
+    Past a split the intersection lanelet is a short stub, and its entry arm is
+    only wherever its own start happens to point. At V2 junction 302
+    10202_10012 is 11 m of S->A6 and 10208_10012 is 13.56 m of E->A6, and both
+    classify as STRAIGHT. Joined to the lanelets feeding them they are
+    A7->A6 and A5->A6 - approaches exactly 180 deg apart, one turning right and
+    one turning left into the same exit. Not a right-before-left pair at all:
+    a left turn giving way to oncoming traffic.
+
+    Only predecessors inside the junction are followed, so a stub fed straight
+    off an ordinary approach road keeps its own arm.
+    """
+    if not cfg.geometry.follow_predecessor_approach:
+        return
+    snap = cfg.geometry.point_snap
+    starts = {}
+    for mv in junction.movements:
+        if not mv.is_vru and len(mv.geometry) >= 2:
+            starts.setdefault(mv.entry_arm, None)
+
+    def feeder(mv):
+        """The lanelet whose driver continues into this one.
+
+        Touching is not enough. Geestland shares 141 of its 158 intersection
+        endpoints, so at a busy node several lanelets end where this one
+        starts and most of them are other streams, not this driver's own past.
+        The one that continues arrives pointing the way this one leaves.
+        """
+        leaving = geo.bearing(mv.geometry[0], mv.geometry[1])
+        best = None
+        best_off = cfg.wait_lines.upstream_heading_deg
+        for other in junction.movements:
+            if other is mv or other.is_vru or len(other.geometry) < 2:
+                continue
+            if geo.distance(other.geometry[-1], mv.geometry[0]) > snap:
+                continue
+            arriving = geo.bearing(other.geometry[-2], other.geometry[-1])
+            off = abs(geo.normalise_angle(arriving - leaving))
+            if off < best_off:
+                best, best_off = other, off
+        return best
+
+    for mv in junction.movements:
+        if mv.is_vru or len(mv.geometry) < 2:
+            continue
+        seen = {id(mv)}
+        root = mv
+        for _hop in range(6):
+            up = feeder(root)
+            if up is None or id(up) in seen:
+                break
+            seen.add(id(up))
+            root = up
+        # A chain that ends up entering and leaving by the same arm has
+        # followed the wrong lanelet back; no driver does that.
+        if root is mv or root.entry_arm == mv.entry_arm \
+                or root.entry_arm == mv.exit_arm:
+            continue
+        mv.approach_arm = mv.entry_arm
+        mv.entry_arm = root.entry_arm
+        arm = junction.arms.get(mv.entry_arm)
+        exit_arm = junction.arms.get(mv.exit_arm)
+        if arm is not None and exit_arm is not None:
+            heading_in = (arm.bearing_deg + 180.0) % 360.0
+            rel = geo.normalise_angle(exit_arm.bearing_deg - heading_in)
+            if abs(rel) <= cfg.geometry.straight_max_deg:
+                mv.turn = TurnType.STRAIGHT
+            elif rel > 0:
+                mv.turn = TurnType.RIGHT
+            else:
+                mv.turn = TurnType.LEFT
+
+
+def _inherit_lane_priority_across_splits(junction, cfg) -> None:
+    """A branch with no sign of its own takes the sign of the lane feeding it.
+
+    Past a split the plate stands before the fork, not on each branch, so the
+    branch has to look back one lane - "go back to the previous center line
+    from that line and check that symbol as well".
+    """
+    for _round in range(4):            # a split of a split, and so on
+        changed = False
+        for mv in junction.movements:
+            if mv.is_vru or mv.own_priority is not None or len(mv.geometry) < 2:
+                continue
+            for other in junction.movements:
+                if other is mv or other.is_vru or other.own_priority is None:
+                    continue
+                if geo.distance(other.geometry[-1], mv.geometry[0]) \
+                        <= cfg.geometry.point_snap:
+                    mv.own_priority = other.own_priority
+                    changed = True
+                    break
+        if not changed:
+            break
+
+
+def _assign_vru_source_arms(junction, cfg) -> None:
+    """Give each bike lane the arm of the road it runs along.
+
+    A bike lane is two linestrings sharing a road_id with no centerline of
+    their own, and it carries whatever sign that road carries - "checking what
+    symbol the road elements have in the starting". Its own geometry sits
+    beside the junction and points at a different arm entirely: road 8216's
+    bike lane lies on arm E, but road 8216 arrives from arm S, and S is the
+    one holding DE 306.
+
+    Where the road has no centerline here - 193 of Berlin's bike lanes - the
+    arm the line itself points at is used instead.
+    """
+    by_road = {}
+    for mv in junction.movements:
+        if not mv.is_vru and mv.road_id:
+            by_road.setdefault(mv.road_id, mv.entry_arm)
+    for mv in junction.movements:
+        if mv.is_vru:
+            mv.source_arm = by_road.get(mv.road_id) or mv.entry_arm
+
+
+def _resolve_real_approaches(junction, cfg) -> None:
+    """Follow each lanelet back to where its driver actually came from.
+
+    Past a split the intersection lanelet is a short stub, and its entry arm is
+    only wherever its own start happens to point. At V2 junction 302
+    10202_10012 is 11 m of S->A6 and 10208_10012 is 13.56 m of E->A6, and both
+    classify as STRAIGHT. Joined to the lanelets feeding them they are
+    A7->A6 and A5->A6 - approaches exactly 180 deg apart, one turning right and
+    one turning left into the same exit. Not a right-before-left pair at all:
+    a left turn giving way to oncoming traffic.
+
+    Only predecessors inside the junction are followed, so a stub fed straight
+    off an ordinary approach road keeps its own arm.
+    """
+    if not cfg.geometry.follow_predecessor_approach:
+        return
+    snap = cfg.geometry.point_snap
+    starts = {}
+    for mv in junction.movements:
+        if not mv.is_vru and len(mv.geometry) >= 2:
+            starts.setdefault(mv.entry_arm, None)
+
+    def feeder(mv):
+        """The lanelet whose driver continues into this one.
+
+        Touching is not enough. Geestland shares 141 of its 158 intersection
+        endpoints, so at a busy node several lanelets end where this one
+        starts and most of them are other streams, not this driver's own past.
+        The one that continues arrives pointing the way this one leaves.
+        """
+        leaving = geo.bearing(mv.geometry[0], mv.geometry[1])
+        best = None
+        best_off = cfg.wait_lines.upstream_heading_deg
+        for other in junction.movements:
+            if other is mv or other.is_vru or len(other.geometry) < 2:
+                continue
+            if geo.distance(other.geometry[-1], mv.geometry[0]) > snap:
+                continue
+            arriving = geo.bearing(other.geometry[-2], other.geometry[-1])
+            off = abs(geo.normalise_angle(arriving - leaving))
+            if off < best_off:
+                best, best_off = other, off
+        return best
+
+    for mv in junction.movements:
+        if mv.is_vru or len(mv.geometry) < 2:
+            continue
+        seen = {id(mv)}
+        root = mv
+        for _hop in range(6):
+            up = feeder(root)
+            if up is None or id(up) in seen:
+                break
+            seen.add(id(up))
+            root = up
+        # A chain that ends up entering and leaving by the same arm has
+        # followed the wrong lanelet back; no driver does that.
+        if root is mv or root.entry_arm == mv.entry_arm \
+                or root.entry_arm == mv.exit_arm:
+            continue
+        mv.approach_arm = mv.entry_arm
+        mv.entry_arm = root.entry_arm
+        arm = junction.arms.get(mv.entry_arm)
+        exit_arm = junction.arms.get(mv.exit_arm)
+        if arm is not None and exit_arm is not None:
+            heading_in = (arm.bearing_deg + 180.0) % 360.0
+            rel = geo.normalise_angle(exit_arm.bearing_deg - heading_in)
+            if abs(rel) <= cfg.geometry.straight_max_deg:
+                mv.turn = TurnType.STRAIGHT
+            elif rel > 0:
+                mv.turn = TurnType.RIGHT
+            else:
+                mv.turn = TurnType.LEFT
+
+
+def _inherit_lane_priority_across_splits(junction, cfg) -> None:
+    """A branch with no sign of its own takes the sign of the lane feeding it.
+
+    Past a split the plate stands before the fork, not on each branch, so the
+    branch has to look back one lane - "go back to the previous center line
+    from that line and check that symbol as well".
+    """
+    for _round in range(4):            # a split of a split, and so on
+        changed = False
+        for mv in junction.movements:
+            if mv.is_vru or mv.own_priority is not None or len(mv.geometry) < 2:
+                continue
+            for other in junction.movements:
+                if other is mv or other.is_vru or other.own_priority is None:
+                    continue
+                if geo.distance(other.geometry[-1], mv.geometry[0]) \
+                        <= cfg.geometry.point_snap:
+                    mv.own_priority = other.own_priority
+                    changed = True
+                    break
+        if not changed:
+            break
+
+
+def _assign_vru_source_arms(junction, cfg) -> None:
+    """Give each bike lane the arm of the road it runs along.
+
+    A bike lane is two linestrings sharing a road_id with no centerline of
+    their own, and it carries whatever sign that road carries - "checking what
+    symbol the road elements have in the starting". Its own geometry sits
+    beside the junction and points at a different arm entirely: road 8216's
+    bike lane lies on arm E, but road 8216 arrives from arm S, and S is the
+    one holding DE 306.
+
+    Where the road has no centerline here - 193 of Berlin's bike lanes - the
+    arm the line itself points at is used instead.
+    """
+    by_road = {}
+    for mv in junction.movements:
+        if not mv.is_vru and mv.road_id:
+            by_road.setdefault(mv.road_id, mv.entry_arm)
+    for mv in junction.movements:
+        if mv.is_vru:
+            mv.source_arm = by_road.get(mv.road_id) or mv.entry_arm
+
+
+def _assign_lane_priorities(junction, cfg) -> None:
+    """Give each lane the sign it carries itself, then inherit where it has none.
+
+    An arm is not reliably one road. At V2 junction 302 all eight arms carry
+    both a DE 306 lane and a DE 205 lane, so the arm's class is decided by
+    whichever element is read last and the DE 306 is thrown away - which is
+    why 10200_10012 (DE 306) was made to give way to 10220_10012 (DE 205).
+
+    A lane with no sign of its own takes the sign of the lane that feeds it:
+    past a split the plate stands before the fork, not on each branch.
+    """
+    for mv in junction.movements:
+        if mv.is_vru or not mv.reg_ids:
+            continue
+        elements = [e for e in (junction.reg_index.get(r) for r in mv.reg_ids)
+                    if e is not None] if hasattr(junction, "reg_index") else []
+        if not elements:
+            elements = [e for e in mv.elements] if hasattr(mv, "elements") else []
+        if elements:
+            priority, _plates, is_signal, explicit, _sig = \
+                classify_reg_elements(elements, cfg)
+            if explicit and not is_signal:
+                mv.own_priority = priority
+
+    # Inherit across a split: a branch with no sign takes its feeder's.
+    unsigned = [m for m in junction.movements
+                if not m.is_vru and m.own_priority is None]
+    for mv in unsigned:
+        start = mv.geometry[0]
+        for other in junction.movements:
+            if other is mv or other.is_vru or other.own_priority is None:
+                continue
+            if geo.distance(other.geometry[-1], start) <= cfg.geometry.point_snap:
+                mv.own_priority = other.own_priority
+                break

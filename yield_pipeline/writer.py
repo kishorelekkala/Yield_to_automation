@@ -41,20 +41,17 @@ def format_yield_to(targets: Sequence[Movement],
 
     from .config import vru_kind
     # Original legacy annotation: pedestrian road_id, cycle road_id_way_id.
-    # Retain the current HD-map grouping of cycle ways by lowest way_id.
-    cycle_groups={}
-    def order(wid):
-        return (0,int(wid)) if str(wid).isdigit() else (1,str(wid))
-    for t in targets:
-        if vru_kind(t.raw,cfg.schema)=='cycle':
-            rid,wid=str(t.road_id),str(t.way_id)
-            if rid not in cycle_groups or order(wid)<order(cycle_groups[rid]):
-                cycle_groups[rid]=wid
+    #
+    # A cycle crossing is drawn as two edges sharing a road_id, and the edge
+    # named is the one THIS lane meets - not the lower-numbered of the two.
+    # Crossing 12662 is 12662_100 for one approach and 12662_500 for another,
+    # because they reach it from opposite sides. Collapsing the pair to its
+    # minimum named the wrong edge for whichever approach met the other one.
     items=[]
     for t in targets:
         kind=vru_kind(t.raw,cfg.schema)
         if kind=='pedestrian': item=str(t.road_id)
-        elif kind=='cycle': item=cfg.output.item_template.format(road_id=t.road_id,way_id=cycle_groups[str(t.road_id)])
+        elif kind=='cycle': item=cfg.output.item_template.format(road_id=t.road_id,way_id=t.way_id)
         else:
             items.append(format_item(t,cfg)); continue
         items.append(f'"{item}"' if cfg.output.quote_items else item)
@@ -161,8 +158,9 @@ def summarise(result: PipelineResult, cfg: PipelineConfig = DEFAULT_CONFIG) -> s
         f"  centre        : ({j.centre[0]:.2f}, {j.centre[1]:.2f})",
         f"  control       : {control_str}",
         f"  arms          : " + ", ".join(
-            f"{name}({arm.priority.name}"
-            + (f", plate {arm.plate_variant}" if arm.plate_variant else "") + ")"
+            f"{name} {arm.bearing_deg:.0f}deg({arm.priority.name}"
+            + (f", plate {'+'.join(arm.plate_variants)}"
+               if arm.plate_variants else "") + ")"
             for name, arm in sorted(j.arms.items())),
         f"  movements     : {len([m for m in j.movements if not m.is_vru])}"
         f" ({len([m for m in j.movements if m.is_vru])} VRU crossings)",

@@ -47,6 +47,15 @@ class Reason(str, Enum):
     RIGHT_BEFORE_LEFT = "right-before-left: other approaches from my right"
     LEFT_YIELDS_ONCOMING = "left turn yields to oncoming traffic"
     VRU_CROSSING = "turning across a pedestrian/cycle crossing"
+    PRIORITY_ROAD_STRAIGHT = ("priority road, straight ahead: does not give way "
+                              "to the crossing")
+    PRIORITY_COURSE = ("travels the DE 1002 course: carries the priority road "
+                       "through the junction and passes first")
+    BIKE_LANE_CROSSED = ("turning across a bike lane on the arm being entered, "
+                         "where the cyclist is going straight")
+    BIKE_LANE_HIGHER = "bike lane comes from a higher priority road"
+    BIKE_LANE_RIGHT = "bike lane comes from the right"
+    BIKE_LANE_LOWER = "bike lane comes from a lower priority road"
     NO_CONFLICT = "paths do not conflict"
     SAME_APPROACH = "same approach arm: queueing, not yielding"
     EQUAL_NO_RULE = "equal class, other is not from the right and not oncoming"
@@ -88,6 +97,7 @@ class Arm:
     priority: PriorityClass = PriorityClass.UNREGULATED
     reg_elements: List[RegulatoryElement] = field(default_factory=list)
     plate_variant: Optional[str] = None
+    plate_variants: tuple = ()
     explicit_sign: bool = False
     signal_normal: bool = False
     signal_left_controlled: bool = False
@@ -111,10 +121,31 @@ class Movement:
     turn: TurnType
     lane_index: int = 0
     signal_group: Optional[str] = None
+    # This lane's own course is the one the 1002 plate draws, so it
+    # carries the priority road through the junction. A plate hangs on
+    # every lane of an approach, but only the one or two that actually
+    # follow the drawn course get the claim.
+    on_priority_course: bool = False
     signal_control: str = "unknown"  # protected / permissive / unknown
     signal_source: str = ""
     protected: bool = False            # has its own green arrow
     is_vru: bool = False               # pedestrian / cycle crossing
+    # This lane carries a DE 350 Zebrastreifen. StVO 26 hands the crossing to
+    # the pedestrian whatever sign the lane's own arm carries, so it is the
+    # one case the priority road does not clear a straight-through.
+    at_zebra_crossing: bool = False
+    # For a bike lane: the arm the ROAD it runs along comes from, which is
+    # where its sign is. The line itself lies beside the junction and points
+    # at whatever arm it happens to sit on, so the two are usually different.
+    source_arm: Optional[str] = None
+    # The sign on THIS lane, where it carries one of its own. An arm can hold
+    # lanes of a priority road and of a minor road at once - at V2 junction
+    # 302 every one of the eight arms does - and then the arm has no single
+    # class to give. The lane's own sign is the honest answer.
+    own_priority: Optional["PriorityClass"] = None
+    # Where this lanelet's own line starts, when the driver actually came from
+    # further back - set only where the two differ. See _resolve_real_approaches.
+    approach_arm: Optional[str] = None
     reg_ids: List[str] = field(default_factory=list)
     raw: Dict = field(default_factory=dict)
     # New field to hold the compass direction

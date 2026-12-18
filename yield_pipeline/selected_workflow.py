@@ -79,15 +79,19 @@ def write_selected(layer,lanes,cells,traffic_rules,cfg,log=print,carriers=None):
 
 
 def approach_lanes(features,cfg):
-    """Selected centerlines that are NOT part of the junction itself.
+    """Every selected centerline, as a candidate to carry a wait line.
 
-    These are the lanes that feed the junction. A wait line belongs on one of
-    them when the intersection lanelet it serves is too short to hold it.
+    A wait line belongs on the lane BEFORE the one it serves when that lane
+    is too short to hold it. That previous lane is often outside the junction,
+    but not always: where a route is split inside the junction the previous
+    lane is another intersection lanelet, which is the 4012/10012 case - its
+    lanelet begins right on the line it gives way to. Excluding intersection
+    lanelets here left that case with nowhere to go. Which lane is actually
+    the predecessor is decided by geometry, in placement.upstream_lane.
     """
     s=cfg.schema
     return [f for f in features if not vru_kind(f['attributes'],s)
-            and str(f['attributes'].get(s.lane_type) or '').lower()==s.centerline_value
-            and str(f['attributes'].get(s.lane_morphology) or '').lower()!=s.intersection_value]
+            and str(f['attributes'].get(s.lane_type) or '').lower()==s.centerline_value]
 
 
 def run_selected(layer,cfg,work_crs,regulatory=None,log=print):
